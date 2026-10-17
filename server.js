@@ -1,0 +1,23 @@
+import "dotenv/config";
+import { createApp } from "./backend/app.js";
+
+const port = Number(process.env.PORT || 3001);
+const app = createApp();
+const server = app.listen(port, () => {
+  console.log(`Converse API listening on http://localhost:${port}`);
+  if (!process.env.GROQ_API_KEY?.trim()) {
+    console.warn("AI chat is disabled: set GROQ_API_KEY in .env and restart the API.");
+  } else {
+    console.log(`AI model: ${process.env.GROQ_MODEL?.trim() || "openai/gpt-oss-120b"}`);
+  }
+});
+
+function shutDown() {
+  server.close(() => {
+    app.locals.db.close();
+    process.exit(0);
+  });
+}
+
+process.on("SIGINT", shutDown);
+process.on("SIGTERM", shutDown);
