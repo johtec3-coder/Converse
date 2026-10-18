@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { bindParameters, createPostgresDatabase, parseBigint } from "../backend/postgres.js";
+import { insertStatement, migrationTableOrder } from "../scripts/migrate-sqlite-data.js";
 
 const projectRoot = fileURLToPath(new URL("../", import.meta.url));
 
@@ -115,4 +116,27 @@ test("PostgreSQL schema migration refuses to run without explicit confirmation",
 
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Refusing to change a database without explicit confirmation/);
+});
+
+test("SQLite data migration refuses to run without explicit confirmation", () => {
+  const result = spawnSync(
+    process.execPath,
+    ["scripts/migrate-sqlite-data.js"],
+    { cwd: projectRoot, encoding: "utf8" },
+  );
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Refusing to copy account data/);
+});
+
+test("data migration preserves safe identifiers and only overwrites known seed tables", () => {
+  assert.equal(
+    insertStatement("users", ["id", "display_name"]),
+    'INSERT INTO public."users" ("id", "display_name") VALUES ($1, $2)',
+  );
+  assert.match(insertStatement("gift_catalog", ["id", "name"]), /ON CONFLICT DO UPDATE SET/);
+  assert.doesNotMatch(insertStatement("users", ["id", "display_name"]), /ON CONFLICT/);
+  assert.deepEqual(migrationTableOrder(
+    'CREATE TABLE users (id TEXT); CREATE TABLE "posts" (id TEXT);',
+  ), ["users", "posts"]);
 });
