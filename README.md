@@ -10,6 +10,20 @@ Converse is a React/Vite social app with an Express API and a local SQLite datab
 
 The development command waits for the API health endpoint before starting Vite, preventing sign-in requests from racing API startup. For API-only work, `npm run dev:server` is still available. The Vite development server proxies `/api` requests to `127.0.0.1:3001`. The API creates `backend/data/converse.sqlite` automatically. Set `DATABASE_PATH` to change its location. In production, `npm start` serves the built frontend and API from the same origin. Build first with `npm run build`, set `NODE_ENV=production`, and use HTTPS.
 
+### Try it on a phone on your local network
+
+For a temporary preview on a phone connected to your trusted home Wi-Fi or your own hotspot:
+
+1. Stop the existing development app in its terminal with **Ctrl+C** (and stop any separate API-only terminal too).
+2. Start both app and API with `npm run dev:phone`. This exposes the Vite frontend on your local network; the development API remains bound to this computer.
+3. In PowerShell, find your computer's Wi-Fi address with `Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254*' } | Select-Object -ExpandProperty IPAddress`.
+4. On your phone, open `http://<computer-ip>:5174` (for example, `http://192.168.1.20:5174`). Keep the computer and phone on the same network and keep the computer awake.
+5. On iPhone, use Safari's **Share → Add to Home Screen**. On Android, use Chrome's **⋮ → Add to Home screen**.
+
+This local HTTP preview is only for a trusted private network; it is not a public website or a secure production PWA. Some phone browser features, including camera access and full PWA installation, require HTTPS and may not work on a local HTTP address. For a reliable installation that works away from your Wi-Fi, deploy the app to an HTTPS host after production storage and database migration are complete. Do not use this preview on public Wi-Fi.
+
+If Windows cannot connect to the preview, check that your Wi-Fi profile is **Private** only when it is your own trusted network, and allow Node.js through Windows Firewall on private networks if prompted. Do not open firewall access on public networks.
+
 ## Publish on Render
 
 Render Free services have an ephemeral filesystem and can spin down; this app stores account and social data in SQLite. Therefore, do not deploy on Render Free for real users: restarts, spin-downs, or deploys can lose user data. A production Render deployment needs a paid web service and persistent storage, plus database backup and restore testing. This repository intentionally does not include a billable Render Blueprint because hosting charges have not been approved.

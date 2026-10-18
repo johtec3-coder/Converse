@@ -69,8 +69,6 @@ try {
 if (!shuttingDown) {
   frontend = spawn(process.execPath, [
     resolve(root, "node_modules/vite/bin/vite.js"),
-    "--host",
-    "127.0.0.1",
     ...process.argv.slice(2),
   ], {
     cwd: root,
