@@ -1,6 +1,7 @@
 import "dotenv/config";
 import { readFile } from "node:fs/promises";
 import pg from "pg";
+import { assertSupabaseTarget } from "../backend/supabaseTarget.js";
 import { fileURLToPath } from "node:url";
 
 const { Pool } = pg;
@@ -12,6 +13,9 @@ if (!process.argv.includes("--apply")) {
 } else if (!process.env.DATABASE_URL?.trim()) {
   console.error("DATABASE_URL must be configured in the local environment before applying the schema.");
   process.exitCode = 1;
+} else if (!process.env.SUPABASE_PROJECT_REF?.trim()) {
+  console.error("SUPABASE_PROJECT_REF must match the project you intend to initialize.");
+  process.exitCode = 1;
 } else {
   const pool = new Pool({
     connectionString: process.env.DATABASE_URL,
@@ -22,6 +26,7 @@ if (!process.argv.includes("--apply")) {
   });
 
   try {
+    assertSupabaseTarget(process.env.DATABASE_URL, process.env.SUPABASE_PROJECT_REF.trim());
     const migration = await readFile(migrationPath, "utf8");
     const client = await pool.connect();
     try {

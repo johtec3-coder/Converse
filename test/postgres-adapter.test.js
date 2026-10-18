@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { openDatabase } from "../backend/database.js";
 import { bindParameters, createPostgresDatabase, parseBigint } from "../backend/postgres.js";
-import { insertStatement, migrationTableOrder } from "../scripts/migrate-sqlite-data.js";
+import { insertStatement, migrateSqliteData, migrationTableOrder } from "../scripts/migrate-sqlite-data.js";
+import { assertSupabaseTarget } from "../backend/supabaseTarget.js";
 
 const projectRoot = fileURLToPath(new URL("../", import.meta.url));
 
@@ -139,4 +144,76 @@ test("data migration preserves safe identifiers and only overwrites known seed t
   assert.deepEqual(migrationTableOrder(
     'CREATE TABLE users (id TEXT); CREATE TABLE "posts" (id TEXT);',
   ), ["users", "posts"]);
+});
+
+test("database migration only accepts the intended Supabase PostgreSQL project", () => {
+  const projectRef = "bjgzulcbztyibnluxsdz";
+
+  assert.doesNotThrow(() => assertSupabaseTarget(
+    `postgresql://postgres:secret@db.${projectRef}.supabase.co:5432/postgres`,
+    projectRef,
+  ));
+  assert.doesNotThrow(() => assertSupabaseTarget(
+    `postgresql://postgres.${projectRef}:secret@aws-0-us-east-1.pooler.supabase.com:5432/postgres`,
+    projectRef,
+  ));
+  assert.throws(
+    () => assertSupabaseTarget("postgresql://postgres:secret@db.otherproject.supabase.co:5432/postgres", projectRef),
+    /does not point to SUPABASE_PROJECT_REF/,
+  );
+  assert.throws(
+    () => assertSupabaseTarget("postgresql://postgres:secret@localhost:5432/postgres", projectRef),
+    /does not point to SUPABASE_PROJECT_REF/,
+  );
+});
+
+test("SQLite data migration snapshots, copies, and verifies rows transactionally", async () => {
+  const directory = await mkdtemp(resolve(tmpdir(), "converse-data-migration-test-"));
+  const sourcePath = resolve(directory, "source.sqlite");
+  const source = openDatabase(sourcePath);
+  source.close();
+
+  const seedTables = new Set(["creator_settings", "gift_catalog", "promotion_settings"]);
+  const counts = new Map([
+    ["creator_settings", 1],
+    ["gift_catalog", 4],
+    ["promotion_settings", 1],
+  ]);
+  let transactionStarted = false;
+  let transactionCommitted = false;
+  let released = false;
+  const client = {
+    async query(sql) {
+      if (sql === "BEGIN") transactionStarted = true;
+      if (sql === "COMMIT") transactionCommitted = true;
+      if (sql.startsWith('SELECT COUNT(*)::bigint AS count FROM public."')) {
+        const table = sql.match(/public\."([^"]+)"/)[1];
+        return { rows: [{ count: counts.get(table) || 0 }] };
+      }
+      const insertedTable = sql.match(/^INSERT INTO public\."([^"]+)"/)?.[1];
+      if (insertedTable && !seedTables.has(insertedTable)) {
+        counts.set(insertedTable, (counts.get(insertedTable) || 0) + 1);
+      }
+      return { rows: [], rowCount: 1 };
+    },
+    release() { released = true; },
+  };
+  const pool = { async connect() { return client; } };
+
+  try {
+    const result = await migrateSqliteData({
+      sourcePath,
+      pool,
+      confirmTarget: true,
+      logger: { log() {} },
+    });
+
+    assert.deepEqual(result, { tableCount: 53, totalRows: 6 });
+    assert.equal(transactionStarted, true);
+    assert.equal(transactionCommitted, true);
+    assert.equal(released, true);
+    assert.equal(counts.get("gift_catalog"), 4);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });

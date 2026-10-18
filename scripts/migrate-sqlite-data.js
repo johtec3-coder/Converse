@@ -8,6 +8,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { openDatabase } from "../backend/database.js";
+import { assertSupabaseTarget } from "../backend/supabaseTarget.js";
 
 const { Pool } = pg;
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -144,6 +145,10 @@ async function main() {
   if (!process.env.DATABASE_URL?.trim()) {
     throw new Error("Set DATABASE_URL locally before copying account data; never paste it into chat or commit it.");
   }
+  if (!process.env.SUPABASE_PROJECT_REF?.trim()) {
+    throw new Error("Set SUPABASE_PROJECT_REF to the intended project before copying account data.");
+  }
+  assertSupabaseTarget(process.env.DATABASE_URL, process.env.SUPABASE_PROJECT_REF.trim());
 
   const pool = new Pool({
     connectionString: process.env.DATABASE_URL,
