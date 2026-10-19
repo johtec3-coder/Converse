@@ -6,8 +6,8 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { openDatabase } from "../backend/database.js";
-import { bindParameters, createPostgresDatabase, parseBigint } from "../backend/postgres.js";
-import { insertStatement, migrateSqliteData, migrationTableOrder } from "../scripts/migrate-sqlite-data.js";
+import { bindParameters, createPostgresDatabase, parseBigint, translateSqliteSql } from "../backend/postgres.js";
+import { externalizeMediaRow, insertStatement, migrateSqliteData, migrationTableOrder } from "../scripts/migrate-sqlite-data.js";
 import { assertSupabaseTarget } from "../backend/supabaseTarget.js";
 
 const projectRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -45,6 +45,29 @@ test("PostgreSQL parameter binding leaves SQL strings, identifiers, and comments
   assert.equal(
     bindParameters("SELECT ?, '?', \"?\", ? -- ?\n/* ? */ AND value = '?'"),
     "SELECT $1, '?', \"?\", $2 -- ?\n/* ? */ AND value = '?'",
+  );
+});
+
+test("PostgreSQL compatibility translation handles SQLite conflict and JSON syntax", () => {
+  assert.equal(
+    translateSqliteSql("INSERT OR IGNORE INTO likes (user_id, post_id) VALUES (?, ?)"),
+    "INSERT INTO likes (user_id, post_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
+  );
+  assert.equal(
+    translateSqliteSql("SELECT id FROM users WHERE username = $1 COLLATE NOCASE"),
+    "SELECT id FROM users WHERE LOWER(username) = LOWER($1)",
+  );
+  assert.equal(
+    translateSqliteSql("SELECT COALESCE(json_extract(pref.preferences_json, '$.private_account'), 0) != 1"),
+    "SELECT COALESCE((pref.preferences_json::jsonb->>'private_account')::boolean, FALSE) IS NOT TRUE",
+  );
+  assert.equal(
+    translateSqliteSql("EXISTS (SELECT 1 FROM json_each(p.media_json) m WHERE json_extract(m.value, '$.isVideo') = 1)"),
+    "EXISTS (SELECT 1 FROM jsonb_array_elements(p.media_json::jsonb) AS m(value) WHERE (m.value->>'isVideo')::boolean IS TRUE)",
+  );
+  assert.equal(
+    translateSqliteSql("UPDATE users SET username = $1 WHERE id = $2"),
+    "UPDATE users SET username = $1 WHERE id = $2",
   );
 });
 
@@ -146,6 +169,50 @@ test("data migration preserves safe identifiers and only overwrites known seed t
   ), ["users", "posts"]);
 });
 
+test("media externalization uses the owning account and stable keys for retryable migration", async () => {
+  const source = openDatabase(":memory:");
+  const userId = "11111111-1111-4111-8111-111111111111";
+  const conversationId = "22222222-2222-4222-8222-222222222222";
+  source.prepare(`
+    INSERT INTO users (id, identifier, username, password_hash, display_name, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(userId, "media-owner@example.test", "media-owner", "hash", "Media Owner", Date.now());
+  source.prepare(`
+    INSERT INTO ai_conversations (id, user_id, title, created_at, updated_at)
+    VALUES (?, ?, 'Media test', ?, ?)
+  `).run(conversationId, userId, Date.now(), Date.now());
+
+  const uploaded = [];
+  const storage = {
+    async persist(value, ownerId, options) {
+      uploaded.push({ ownerId, options });
+      return { __converse_storage_object: `${ownerId}/${options.keyPrefix}/0.png`, contentType: "image/png" };
+    },
+  };
+  try {
+    const post = await externalizeMediaRow("posts", {
+      id: "33333333-3333-4333-8333-333333333333",
+      user_id: userId,
+      media_json: '[{"url":"data:image/png;base64,AA=="}]',
+      sound_json: null,
+    }, source, storage);
+    const attachments = await externalizeMediaRow("ai_messages", {
+      id: "44444444-4444-4444-8444-444444444444",
+      conversation_id: conversationId,
+      attachments_json: '[{"dataUrl":"data:image/png;base64,AA=="}]',
+    }, source, storage);
+
+    assert.equal(uploaded.length, 2);
+    assert.deepEqual(uploaded.map(({ ownerId: uploadedOwner }) => uploadedOwner), [userId, userId]);
+    assert.match(uploaded[0].options.keyPrefix, /^[a-f0-9]{64}$/);
+    assert.match(uploaded[1].options.keyPrefix, /^[a-f0-9]{64}$/);
+    assert.match(post.media_json, /__converse_storage_object/);
+    assert.match(attachments.attachments_json, /__converse_storage_object/);
+  } finally {
+    source.close();
+  }
+});
+
 test("database migration only accepts the intended Supabase PostgreSQL project", () => {
   const projectRef = "bjgzulcbztyibnluxsdz";
 
@@ -208,7 +275,7 @@ test("SQLite data migration snapshots, copies, and verifies rows transactionally
       logger: { log() {} },
     });
 
-    assert.deepEqual(result, { tableCount: 53, totalRows: 6 });
+    assert.deepEqual(result, { tableCount: 54, totalRows: 6 });
     assert.equal(transactionStarted, true);
     assert.equal(transactionCommitted, true);
     assert.equal(released, true);

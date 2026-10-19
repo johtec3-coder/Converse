@@ -12,7 +12,7 @@ test("Supabase schema migration creates all tables before their foreign-key depe
     tables.set(match[1].toLowerCase(), { position: match.index, body: match[2] });
   }
 
-  assert.equal(tables.size, 53);
+  assert.equal(tables.size, 54);
   assert.ok(tables.has("users"));
   assert.ok(tables.has("posts"));
   assert.ok(tables.has("verification_subscriptions"));
@@ -29,7 +29,7 @@ test("Supabase schema migration creates all tables before their foreign-key depe
 test("Supabase schema migration is PostgreSQL SQL and contains no account data", async () => {
   const sql = await readFile(migrationUrl, "utf8");
 
-  assert.equal((sql.match(/CREATE (?:UNIQUE )?INDEX\b/gi) || []).length, 27);
+  assert.equal((sql.match(/CREATE (?:UNIQUE )?INDEX\b/gi) || []).length, 28);
   assert.match(sql, /CREATE EXTENSION IF NOT EXISTS citext/);
   assert.match(sql, /username CITEXT NOT NULL UNIQUE/);
   assert.doesNotMatch(sql, /\b(?:AUTOINCREMENT|PRAGMA|sqlite_master|INSERT OR IGNORE)\b/i);

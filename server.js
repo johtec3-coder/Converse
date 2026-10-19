@@ -4,6 +4,7 @@ import { createApp } from "./backend/app.js";
 const port = Number(process.env.PORT || 3001);
 const host = process.env.HOST?.trim() || (process.env.NODE_ENV === "production" ? "0.0.0.0" : "127.0.0.1");
 const app = createApp();
+await app.locals.database.checkConnection();
 const server = app.listen(port, host, () => {
   console.log(`Converse API listening on http://localhost:${port}`);
   if (!process.env.GROQ_API_KEY?.trim()) {
@@ -15,8 +16,12 @@ const server = app.listen(port, host, () => {
 
 function shutDown() {
   server.close(() => {
-    app.locals.db.close();
-    process.exit(0);
+    app.locals.database.close()
+      .then(() => process.exit(0))
+      .catch((error) => {
+        console.error("Database shutdown failed:", error);
+        process.exitCode = 1;
+      });
   });
 }
 

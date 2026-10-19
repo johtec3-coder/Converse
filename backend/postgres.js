@@ -79,6 +79,45 @@ function bindParameters(sql) {
   return result;
 }
 
+export function translateSqliteSql(sql) {
+  const ignoreConflict = /\bINSERT\s+OR\s+IGNORE\s+INTO\b/i.test(sql);
+  let translated = sql
+    .replace(/\bINSERT\s+OR\s+IGNORE\s+INTO\b/gi, "INSERT INTO")
+    .replace(
+      /(?:([a-z_][a-z0-9_]*)\.)?username\s*=\s*(\$\d+)\s+COLLATE\s+NOCASE/gi,
+      (_match, table = "", parameter) => `LOWER(${table ? `${table}.` : ""}username) = LOWER(${parameter})`,
+    )
+    .replace(/\bCOLLATE\s+NOCASE\b/gi, "");
+
+  if (ignoreConflict) {
+    translated = `${translated.trimEnd()} ON CONFLICT DO NOTHING`;
+  }
+
+  translated = translated
+    .replace(
+      /EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+json_each\(p\.media_json\)\s+m\s+WHERE\s+json_extract\(m\.value,\s*'\$\.isVideo'\)\s*=\s*1\s*\)/gi,
+      "EXISTS (SELECT 1 FROM jsonb_array_elements(p.media_json::jsonb) AS m(value) WHERE (m.value->>'isVideo')::boolean IS TRUE)",
+    )
+    .replace(
+      /json_extract\(pref\.preferences_json,\s*'\$\.private_account'\)\s*=\s*1/gi,
+      "(pref.preferences_json::jsonb->>'private_account')::boolean IS TRUE",
+    )
+    .replace(
+      /COALESCE\(json_extract\(pref\.preferences_json,\s*'\$\.private_account'\),\s*0\)\s*!=\s*1/gi,
+      "COALESCE((pref.preferences_json::jsonb->>'private_account')::boolean, FALSE) IS NOT TRUE",
+    )
+    .replace(
+      /COALESCE\(json_extract\(pref\.preferences_json,\s*'\$\.private_account'\),\s*0\)/gi,
+      "COALESCE((pref.preferences_json::jsonb->>'private_account')::boolean, FALSE)",
+    )
+    .replace(
+      /json_extract\(c\.targeting_json,\s*'\$\.audience'\)/gi,
+      "(c.targeting_json::jsonb->>'audience')",
+    );
+
+  return translated;
+}
+
 export function createPostgresDatabase({
   connectionString = process.env.DATABASE_URL,
   pool,
@@ -108,7 +147,7 @@ export function createPostgresDatabase({
 
   async function query(text, values = []) {
     const client = transactionContext.getStore()?.client || connectionPool;
-    return client.query(bindParameters(text), values);
+    return client.query(bindParameters(translateSqliteSql(text)), values);
   }
 
   return {
@@ -130,6 +169,9 @@ export function createPostgresDatabase({
     },
     async exec(text) {
       return query(text);
+    },
+    async checkConnection() {
+      await query("SELECT 1");
     },
     transaction(callback) {
       if (typeof callback !== "function") throw new TypeError("Transaction callback must be a function.");

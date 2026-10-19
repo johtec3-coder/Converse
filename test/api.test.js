@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import { createApp } from "../backend/app.js";
 import { MEDIA_FILTERS } from "../src/mediaFilterCatalog.js";
@@ -8,7 +8,61 @@ const app = createApp({ databasePath: ":memory:" });
 let server;
 let baseUrl;
 
+test("API selects PostgreSQL persistence when DATABASE_URL is configured", async () => {
+  const previousDatabaseUrl = process.env.DATABASE_URL;
+  process.env.DATABASE_URL = "postgresql://staging.example.invalid/converse";
+  let postgresApp;
+  try {
+    postgresApp = createApp();
+    assert.equal(postgresApp.locals.database.raw, undefined);
+  } finally {
+    if (previousDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = previousDatabaseUrl;
+  }
+  await postgresApp.locals.database.close();
+});
+
+test("production startup refuses to fall back to local SQLite", () => {
+  const envNames = ["NODE_ENV", "DATABASE_URL", "SUPABASE_PROJECT_REF", "PUBLIC_ORIGIN", "UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN"];
+  const previous = Object.fromEntries(envNames.map((name) => [name, process.env[name]]));
+  try {
+    process.env.NODE_ENV = "production";
+    for (const name of envNames.slice(1)) delete process.env[name];
+    assert.throws(() => createApp(), /DATABASE_URL must be configured for production/);
+  } finally {
+    for (const name of envNames) {
+      if (previous[name] === undefined) delete process.env[name];
+      else process.env[name] = previous[name];
+    }
+  }
+});
+
 before(async () => {
+
+test("production startup requires Supabase Storage configuration", () => {
+  const names = [
+    "NODE_ENV", "DATABASE_URL", "SUPABASE_PROJECT_REF", "PUBLIC_ORIGIN",
+    "UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN",
+    "SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_STORAGE_BUCKET",
+  ];
+  const previous = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  const projectRef = "abcdefghijklmnopqrst";
+  try {
+    process.env.NODE_ENV = "production";
+    process.env.DATABASE_URL = `postgresql://postgres:secret@db.${projectRef}.supabase.co:5432/postgres`;
+    process.env.SUPABASE_PROJECT_REF = projectRef;
+    process.env.PUBLIC_ORIGIN = "https://converse.example.test";
+    process.env.UPSTASH_REDIS_REST_URL = "https://redis.example.test";
+    process.env.UPSTASH_REDIS_REST_TOKEN = "test-token";
+    for (const name of names.slice(6)) delete process.env[name];
+    assert.throws(() => createApp(), /Configure Supabase Storage for production uploads/);
+  } finally {
+    for (const name of names) {
+      if (previous[name] === undefined) delete process.env[name];
+      else process.env[name] = previous[name];
+    }
+  }
+});
   server = app.listen(0);
   await new Promise((resolve) => server.once("listening", resolve));
   baseUrl = `http://127.0.0.1:${server.address().port}`;
@@ -38,6 +92,415 @@ async function request(path, { cookie, method = "GET", body, headers: extraHeade
   };
 }
 
+function createTestAccount(username, name) {
+  const id = randomUUID();
+  const token = randomUUID();
+  const timestamp = Date.now();
+  app.locals.db.prepare(`
+    INSERT INTO users (id, identifier, username, password_hash, display_name, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(id, `${username}@example.test`, username, "unused-test-password-hash", name, timestamp);
+  app.locals.db.prepare(`
+    INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)
+  `).run(createHash("sha256").update(token).digest("hex"), id, timestamp + 86_400_000, timestamp);
+  return { data: { user: { id, username } }, cookie: `converse_session=${token}` };
+}
+
+test("account deletion requires confirmation and retains finance records while revoking access", async () => {
+  const subscribed = createTestAccount("delete-subscriber", "Delete Subscriber");
+  const subscriptionPaymentId = randomUUID();
+  app.locals.db.prepare(`
+    INSERT INTO verification_payments (id, user_id, reference, amount_minor, currency, status, created_at)
+    VALUES (?, ?, ?, 1000, 'NGN', 'paid', ?)
+  `).run(subscriptionPaymentId, subscribed.data.user.id, randomUUID(), Date.now());
+  app.locals.db.prepare(`
+    INSERT INTO verification_subscriptions (id, user_id, payment_id, status, starts_at, expires_at)
+    VALUES (?, ?, ?, 'active', ?, ?)
+  `).run(randomUUID(), subscribed.data.user.id, subscriptionPaymentId, Date.now(), Date.now() + 86_400_000);
+  const blockedDeletion = await request("/api/users/me", {
+    method: "DELETE",
+    cookie: subscribed.cookie,
+    body: { confirmation: subscribed.data.user.username },
+  });
+  assert.equal(blockedDeletion.status, 409);
+  assert.equal((await request("/api/users/me", { cookie: subscribed.cookie })).status, 200);
+
+  const awaitingPayout = createTestAccount("delete-pending-payout", "Delete Pending Payout");
+  app.locals.db.prepare(`
+    INSERT INTO withdrawals (id, user_id, idempotency_key, amount_minor, currency, status, destination_masked, created_at, updated_at)
+    VALUES (?, ?, ?, 1000, 'NGN', 'under_review', '****1234', ?, ?)
+  `).run(randomUUID(), awaitingPayout.data.user.id, randomUUID(), Date.now(), Date.now());
+  const payoutBlockedDeletion = await request("/api/users/me", {
+    method: "DELETE",
+    cookie: awaitingPayout.cookie,
+    body: { confirmation: awaitingPayout.data.user.username },
+  });
+  assert.equal(payoutBlockedDeletion.status, 409);
+  assert.match(payoutBlockedDeletion.data.error, /Resolve pending payments/);
+
+  const account = createTestAccount("delete-account", "Delete Account");
+  const post = await request("/api/posts", {
+    method: "POST",
+    cookie: account.cookie,
+    body: { caption: "Remove this account content" },
+  });
+  assert.equal(post.status, 201);
+  app.locals.db.prepare(`
+    INSERT INTO creator_cash_ledger (id, user_id, kind, amount_minor, currency, status, source_type, source_id, created_at)
+    VALUES (?, ?, 'adjustment', 500, 'NGN', 'confirmed', 'test', ?, ?)
+  `).run(randomUUID(), account.data.user.id, randomUUID(), Date.now());
+
+  const wrongConfirmation = await request("/api/users/me", {
+    method: "DELETE",
+    cookie: account.cookie,
+    body: { confirmation: "wrong-name" },
+  });
+  assert.equal(wrongConfirmation.status, 400);
+  const deleted = await request("/api/users/me", {
+    method: "DELETE",
+    cookie: account.cookie,
+    body: { confirmation: account.data.user.username },
+  });
+  assert.equal(deleted.status, 204);
+  assert.equal((await request("/api/users/me", { cookie: account.cookie })).status, 401);
+  assert.equal(app.locals.db.prepare("SELECT COUNT(*) AS count FROM posts WHERE user_id = ?").get(account.data.user.id).count, 0);
+  assert.equal(app.locals.db.prepare("SELECT COUNT(*) AS count FROM creator_cash_ledger WHERE user_id = ?").get(account.data.user.id).count, 1);
+  const anonymizedUsername = app.locals.db.prepare("SELECT username FROM users WHERE id = ?").get(account.data.user.id).username;
+  assert.match(anonymizedUsername, /^deleted_[a-f0-9]{16}$/);
+  assert.equal((await request(`/api/users/${anonymizedUsername}`, { cookie: subscribed.cookie })).status, 404);
+  const userSearch = await request("/api/users/search?q=Deleted%20account", { cookie: subscribed.cookie });
+  assert.equal(userSearch.data.users.some((user) => user.username === anonymizedUsername), false);
+});
+
+test("post media is stored through the configured media adapter and returned as a resolved URL", async () => {
+  const account = createTestAccount("storage-adapter-user", "Storage Adapter User");
+  const recipient = createTestAccount("storage-adapter-recipient", "Storage Adapter Recipient");
+  const previousStorage = app.locals.database.mediaStorage;
+  const ownerPaths = [];
+  let storedObject = 0;
+  app.locals.database.mediaStorage = {
+    async persist(value, ownerId) {
+      ownerPaths.push(ownerId);
+      const visit = (item) => {
+        if (typeof item === "string" && item.startsWith("data:")) {
+          storedObject += 1;
+          return { __converse_storage_object: `${ownerId}/uploaded-${storedObject}.png`, contentType: "image/png" };
+        }
+        if (Array.isArray(item)) return item.map(visit);
+        if (!item || typeof item !== "object") return item;
+        return Object.fromEntries(Object.entries(item).map(([key, child]) => [key, visit(child)]));
+      };
+      return visit(value);
+    },
+    async resolve(value) {
+      if (Array.isArray(value)) return Promise.all(value.map((item) => this.resolve(item)));
+      if (!value || typeof value !== "object") return value;
+      if (Object.hasOwn(value, "__converse_storage_object")) {
+        return `https://storage.example.test/${value.__converse_storage_object}`;
+      }
+      return Object.fromEntries(await Promise.all(Object.entries(value).map(async ([key, child]) => [key, await this.resolve(child)])));
+    },
+  };
+  try {
+    const created = await request("/api/posts", {
+      method: "POST",
+      cookie: account.cookie,
+      body: {
+        caption: "Storage-backed media",
+        media: [{ dataUrl: "data:image/png;base64,YQ==", isVideo: false }],
+      },
+    });
+    assert.equal(created.status, 201);
+    assert.deepEqual(ownerPaths, [account.data.user.id]);
+    assert.equal(created.data.post.media[0].url, `https://storage.example.test/${account.data.user.id}/uploaded-1.png`);
+    const persisted = app.locals.db.prepare("SELECT media_json FROM posts WHERE id = ?").get(created.data.post.id);
+    assert.match(persisted.media_json, /__converse_storage_object/);
+
+    const comment = await request(`/api/posts/${created.data.post.id}/comments`, {
+      method: "POST",
+      cookie: account.cookie,
+      body: { kind: "photo", payload: { image: "data:image/png;base64,YQ==" } },
+    });
+    assert.equal(comment.status, 201);
+    assert.equal(comment.data.comment.payload.image, `https://storage.example.test/${account.data.user.id}/uploaded-2.png`);
+
+    const conversation = await request("/api/conversations", {
+      method: "POST",
+      cookie: account.cookie,
+      body: { userId: recipient.data.user.id },
+    });
+    assert.equal(conversation.status, 201);
+    const message = await request(`/api/conversations/${conversation.data.conversation.id}/messages`, {
+      method: "POST",
+      cookie: account.cookie,
+      body: { kind: "image", text: "Shared image", payload: { url: "data:image/png;base64,YQ==" } },
+    });
+    assert.equal(message.status, 201);
+    assert.equal(message.data.message.payload.url, `https://storage.example.test/${account.data.user.id}/uploaded-3.png`);
+    const history = await request(`/api/conversations/${conversation.data.conversation.id}/messages`, { cookie: recipient.cookie });
+    assert.equal(history.data.messages[0].payload.url, `https://storage.example.test/${account.data.user.id}/uploaded-3.png`);
+  } finally {
+    app.locals.database.mediaStorage = previousStorage;
+  }
+});
+
+test("comment creation is rate limited per authenticated account", async () => {
+  const author = createTestAccount("rate-limit-author", "Rate Limit Author");
+  const commenter = createTestAccount("rate-limit-commenter", "Rate Limit Commenter");
+  const post = await request("/api/posts", {
+    method: "POST",
+    cookie: author.cookie,
+    body: { caption: "Rate limit test post" },
+  });
+  assert.equal(post.status, 201);
+
+  for (let index = 0; index < 30; index += 1) {
+    const comment = await request(`/api/posts/${post.data.post.id}/comments`, {
+      method: "POST",
+      cookie: commenter.cookie,
+      body: { text: `Rate limit test ${index}` },
+    });
+    assert.equal(comment.status, 201);
+  }
+  const limited = await request(`/api/posts/${post.data.post.id}/comments`, {
+    method: "POST",
+    cookie: commenter.cookie,
+    body: { text: "One comment too many" },
+  });
+  assert.equal(limited.status, 429);
+});
+
+test("media-bearing post creation is rate limited per authenticated account", async () => {
+  const owner = createTestAccount("rate-limit-upload", "Rate Limit Upload");
+  for (let index = 0; index < 10; index += 1) {
+    const post = await request("/api/posts", {
+      method: "POST",
+      cookie: owner.cookie,
+      body: { caption: `Upload rate limit test ${index}`, media: [{ dataUrl: "https://example.test/image.png" }] },
+    });
+    assert.equal(post.status, 201);
+  }
+  const limited = await request("/api/posts", {
+    method: "POST",
+    cookie: owner.cookie,
+    body: { caption: "One upload too many", media: [{ dataUrl: "https://example.test/image.png" }] },
+  });
+  assert.equal(limited.status, 429);
+});
+
+test("search finds public profiles, hashtagged media and only the searcher's groups", async () => {
+  const creator = await request("/api/auth/signup", {
+    method: "POST",
+    body: { identifier: "ambient-creator@example.com", password: "secure-password-1", name: "Ambient Creator" },
+  });
+  const member = await request("/api/auth/signup", {
+    method: "POST",
+    body: { identifier: "ambient-member@example.com", password: "secure-password-2", name: "Ambient Member" },
+  });
+  const outsider = await request("/api/auth/signup", {
+    method: "POST",
+    body: { identifier: "ambient-outsider@example.com", password: "secure-password-3", name: "Ambient Outsider" },
+  });
+
+  const photo = await request("/api/posts", {
+    method: "POST",
+    cookie: creator.cookie,
+    body: {
+      caption: "Golden hour #ambienttones",
+      type: "photo",
+      media: [{ dataUrl: "https://example.com/ambient.jpg" }],
+    },
+  });
+  const video = await request("/api/posts", {
+    method: "POST",
+    cookie: creator.cookie,
+    body: {
+      caption: "A quiet edit #ambienttones",
+      type: "video",
+      media: [{ dataUrl: "https://example.com/ambient.mp4", isVideo: true }],
+    },
+  });
+  const text = await request("/api/posts", {
+    method: "POST",
+    cookie: creator.cookie,
+    body: { caption: "A note for #ambienttones" },
+  });
+  const group = await request("/api/groups", {
+    method: "POST",
+    cookie: creator.cookie,
+    body: {
+      name: "Ambient Film Club",
+      description: "Share edits",
+      memberIds: [member.data.user.id],
+    },
+  });
+
+  const memberResults = await request("/api/search?q=ambient", { cookie: member.cookie });
+  assert.equal(memberResults.status, 200);
+  assert.ok(memberResults.data.users.some((user) => user.id === creator.data.user.id));
+  assert.deepEqual(
+    memberResults.data.posts.map((post) => post.id).sort(),
+    [photo, video, text].map(({ data }) => data.post.id).sort(),
+  );
+  assert.ok(memberResults.data.hashtags.some((tag) => tag.tag === "ambienttones"));
+  assert.ok(memberResults.data.groups.some((item) => item.id === group.data.group.id));
+  assert.equal(memberResults.data.posts.find((post) => post.id === video.data.post.id).media[0].isVideo, true);
+
+  const videoResults = await request("/api/search?q=ambient&type=videos", { cookie: member.cookie });
+  assert.deepEqual(videoResults.data.posts.map((post) => post.id), [video.data.post.id]);
+  const photoResults = await request("/api/search?q=ambient&type=photos", { cookie: member.cookie });
+  assert.deepEqual(photoResults.data.posts.map((post) => post.id), [photo.data.post.id]);
+
+  const hashtagResults = await request("/api/search?q=%23AMBIENT", { cookie: member.cookie });
+  assert.equal(hashtagResults.data.posts.length, 3);
+  assert.ok(hashtagResults.data.hashtags.some((tag) => tag.tag === "ambienttones"));
+
+  const outsiderResults = await request("/api/search?q=ambient", { cookie: outsider.cookie });
+  assert.equal(outsiderResults.data.groups.length, 0);
+});
+
+test("private and blocked profiles protect post interactions and relationship lists", async () => {
+  const owner = createTestAccount("privacy-owner", "Privacy Owner");
+  const follower = createTestAccount("privacy-follower", "Privacy Follower");
+  const visitor = createTestAccount("privacy-visitor", "Privacy Visitor");
+
+  await request("/api/users/me/preferences", {
+    method: "PUT",
+    cookie: owner.cookie,
+    body: { preferences: { private_account: true } },
+  });
+  const privateUserSearch = await request("/api/users/search?q=Privacy%20Owner", { cookie: visitor.cookie });
+  assert.equal(privateUserSearch.data.users.some((user) => user.id === owner.data.user.id), false);
+  const privateGlobalSearch = await request("/api/search?q=Privacy%20Owner", { cookie: visitor.cookie });
+  assert.equal(privateGlobalSearch.data.users.some((user) => user.id === owner.data.user.id), false);
+  const post = await request("/api/posts", {
+    method: "POST",
+    cookie: owner.cookie,
+    body: {
+      caption: "Private video",
+      type: "video",
+      media: [{ dataUrl: "https://example.com/private.mp4", isVideo: true }],
+    },
+  });
+  assert.equal(post.status, 201);
+  const postId = post.data.post.id;
+
+  app.locals.db.prepare("INSERT INTO follows (follower_id, followed_id, created_at) VALUES (?, ?, ?)")
+    .run(follower.data.user.id, owner.data.user.id, Date.now());
+  app.locals.db.prepare("INSERT INTO follows (follower_id, followed_id, created_at) VALUES (?, ?, ?)")
+    .run(owner.data.user.id, follower.data.user.id, Date.now());
+
+  assert.equal((await request(`/api/posts/${postId}`, { cookie: follower.cookie })).status, 200);
+  assert.equal((await request(`/api/posts/${postId}/comments`, { cookie: follower.cookie })).status, 200);
+  assert.equal((await request(`/api/users/${owner.data.user.id}/followers`, { cookie: follower.cookie })).status, 200);
+  assert.equal((await request(`/api/users/${owner.data.user.id}/following`, { cookie: follower.cookie })).status, 200);
+
+  const followRequest = await request(`/api/users/${owner.data.user.id}/follow`, {
+    method: "POST",
+    cookie: visitor.cookie,
+  });
+  assert.equal(followRequest.status, 202);
+  assert.equal(followRequest.data.requested, true);
+  assert.equal((await request(`/api/posts/${postId}`, { cookie: visitor.cookie })).status, 404);
+  assert.equal((await request("/api/users/me/follow-requests", { cookie: owner.cookie })).data.requests[0].id, visitor.data.user.id);
+  assert.deepEqual((await request(`/api/users/${owner.data.user.id}/follow`, {
+    method: "DELETE",
+    cookie: visitor.cookie,
+  })).data, { following: false, requested: false });
+  assert.equal((await request("/api/users/me/follow-requests", { cookie: owner.cookie })).data.requests.length, 0);
+  await request(`/api/users/${owner.data.user.id}/follow`, { method: "POST", cookie: visitor.cookie });
+  assert.deepEqual((await request(`/api/users/me/follow-requests/${visitor.data.user.id}`, {
+    method: "DELETE",
+    cookie: owner.cookie,
+  })).data, { removed: true });
+  assert.equal((await request(`/api/posts/${postId}`, { cookie: visitor.cookie })).status, 404);
+
+  const blockedRoutes = [
+    ["GET", `/api/posts/${postId}`],
+    ["GET", `/api/posts/${postId}/comments`],
+    ["POST", `/api/posts/${postId}/comments`, { text: "Unauthorized comment" }],
+    ["POST", `/api/posts/${postId}/likes`],
+    ["DELETE", `/api/posts/${postId}/likes`],
+    ["POST", `/api/posts/${postId}/bookmarks`],
+    ["DELETE", `/api/posts/${postId}/bookmarks`],
+    ["POST", `/api/posts/${postId}/reposts`],
+    ["DELETE", `/api/posts/${postId}/reposts`],
+    ["GET", `/api/users/${owner.data.user.id}/followers`],
+    ["GET", `/api/users/${owner.data.user.id}/following`],
+    ["POST", `/api/creator/videos/${postId}/view/start`],
+    ["POST", `/api/creator/videos/${postId}/share`],
+  ];
+  for (const [method, path, body] of blockedRoutes) {
+    assert.equal((await request(path, { cookie: visitor.cookie, method, body })).status, 404, `${method} ${path}`);
+  }
+
+  await request("/api/users/me/preferences", {
+    method: "PUT",
+    cookie: owner.cookie,
+    body: { preferences: { private_account: false } },
+  });
+  const blocked = await request(`/api/users/${visitor.data.user.id}/block`, {
+    cookie: owner.cookie,
+    method: "POST",
+  });
+  assert.deepEqual(blocked.data, { blocked: true });
+  for (const [method, path, body] of blockedRoutes) {
+    assert.equal((await request(path, { cookie: visitor.cookie, method, body })).status, 404, `${method} ${path} when blocked`);
+  }
+  assert.equal((await request(`/api/users/${owner.data.user.id}/follow`, {
+    cookie: visitor.cookie,
+    method: "POST",
+  })).status, 404);
+});
+
+test("unverified playback cannot qualify views or allocate creator rewards", async () => {
+  const creator = createTestAccount("payout-test-creator", "Payout Test Creator");
+  const viewer = createTestAccount("payout-test-viewer", "Payout Test Viewer");
+  const previousAdminIds = process.env.ADMIN_USER_IDS;
+  try {
+    process.env.ADMIN_USER_IDS = creator.data.user.id;
+    const post = await request("/api/posts", {
+      method: "POST",
+      cookie: creator.cookie,
+      body: {
+        caption: "Payout verification test",
+        type: "video",
+        media: [{ dataUrl: "https://example.com/payout-test.mp4", isVideo: true }],
+      },
+    });
+    assert.equal(post.status, 201);
+    const startedAt = Date.now() - 60_000;
+    const viewSessionId = randomUUID();
+    app.locals.db.prepare(`
+      INSERT INTO video_view_sessions (id, post_id, viewer_id, started_at, day_key)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(viewSessionId, post.data.post.id, viewer.data.user.id, startedAt, new Date(startedAt).toISOString().slice(0, 10));
+
+    const completion = await request(`/api/creator/videos/${post.data.post.id}/view/${viewSessionId}/complete`, {
+      method: "POST",
+      cookie: viewer.cookie,
+    });
+    assert.equal(completion.status, 200);
+    assert.equal(completion.data.qualified, false);
+    assert.deepEqual(app.locals.db.prepare("SELECT qualified, risk_code FROM video_view_sessions WHERE id = ?")
+      .get(viewSessionId), { qualified: 0, risk_code: "playback_unverified" });
+
+    const fundId = randomUUID();
+    const allocation = await request(`/api/admin/creator/revenue/${fundId}/allocate`, {
+      method: "POST",
+      cookie: creator.cookie,
+    });
+    assert.equal(allocation.status, 503);
+    assert.equal(app.locals.db.prepare("SELECT COUNT(*) AS count FROM creator_reward_allocations WHERE fund_id = ?")
+      .get(fundId).count, 0);
+    assert.equal(app.locals.db.prepare("SELECT COUNT(*) AS count FROM creator_cash_ledger WHERE kind = 'video_reward'")
+      .get().count, 0);
+  } finally {
+    if (previousAdminIds === undefined) delete process.env.ADMIN_USER_IDS;
+    else process.env.ADMIN_USER_IDS = previousAdminIds;
+  }
+});
+
 test("persists every available filter, supports negative colour filters and rejects arbitrary CSS", async () => {
   const creator = await request("/api/auth/signup", {
     method: "POST",
@@ -59,9 +522,12 @@ test("persists every available filter, supports negative colour filters and reje
   const availableFilters = MEDIA_FILTERS.filter(({ css }) => css !== null);
   for (let offset = 0; offset < availableFilters.length; offset += 10) {
     const batch = availableFilters.slice(offset, offset + 10);
+    const batchOwner = offset === 0
+      ? creator
+      : createTestAccount(`filter-batch-${offset}`, `Filter Batch ${offset}`);
     const filteredPost = await request("/api/posts", {
       method: "POST",
-      cookie: creator.cookie,
+      cookie: batchOwner.cookie,
       body: {
         caption: `Filter batch ${offset}`,
         media: batch.map((filter) => ({ dataUrl, isVideo: false, filter: filter.css })),
@@ -120,7 +586,10 @@ test("persists private AI conversation history and account preferences", async (
     receivedBubbleColor: "#30323c",
     bubbleShape: "round",
   });
-  assert.equal((await request(`/api/users/${owner.data.user.username}`, { cookie: otherCookie })).status, 404);
+  const privateProfile = await request(`/api/users/${owner.data.user.username}`, { cookie: otherCookie });
+  assert.equal(privateProfile.status, 200);
+  assert.equal(privateProfile.data.user.isPrivate, true);
+  assert.deepEqual(privateProfile.data.posts, []);
   const privatePost = await request("/api/posts", {
     method: "POST",
     cookie: ownerCookie,
@@ -185,11 +654,23 @@ test("persists private AI conversation history and account preferences", async (
     body: { preferences: { invalid: { nested: true } } },
   })).status, 400);
   const followed = await request(`/api/users/${owner.data.user.id}/follow`, { cookie: otherCookie, method: "POST" });
-  assert.equal(followed.status, 200);
+  assert.equal(followed.status, 202);
+  assert.deepEqual(followed.data, { following: false, requested: true });
+  assert.equal((await request(`/api/users/${owner.data.user.username}`, { cookie: otherCookie })).data.user.followRequestPending, true);
+  const requests = await request("/api/users/me/follow-requests", { cookie: ownerCookie });
+  assert.equal(requests.data.requests[0].id, other.data.user.id);
+  const approvedRequest = await request(`/api/users/me/follow-requests/${other.data.user.id}/accept`, {
+    cookie: ownerCookie,
+    method: "POST",
+  });
+  assert.deepEqual(approvedRequest.data, { following: true, requested: false });
   assert.equal((await request(`/api/users/${owner.data.user.username}`, { cookie: otherCookie })).status, 200);
   assert.equal((await request("/api/feed", { cookie: otherCookie })).data.posts.some((post) => post.id === privatePost.data.post.id), true);
-  app.locals.db.prepare("INSERT INTO account_blocks (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)")
-    .run(owner.data.user.id, other.data.user.id, Date.now());
+  const blocked = await request(`/api/users/${other.data.user.id}/block`, {
+    cookie: ownerCookie,
+    method: "POST",
+  });
+  assert.deepEqual(blocked.data, { blocked: true });
   assert.equal((await request(`/api/users/${owner.data.user.username}`, { cookie: otherCookie })).status, 404);
   assert.equal((await request("/api/feed", { cookie: otherCookie })).data.posts.some((post) => post.id === privatePost.data.post.id), false);
   assert.equal((await request(`/api/ai/conversations/${conversationId}`, { cookie: ownerCookie, method: "DELETE" })).status, 204);
@@ -510,14 +991,16 @@ test("authenticates users and persists social and direct-message actions", async
     method: "POST",
     cookie: samCookie,
   });
-  assert.equal(qualifiedVideoView.data.qualified, true);
+  assert.equal(qualifiedVideoView.data.qualified, false);
+  assert.equal(app.locals.db.prepare("SELECT risk_code FROM video_view_sessions WHERE id = ?")
+    .get(videoView.data.viewSessionId).risk_code, "playback_unverified");
   const duplicateVideoView = await request(`/api/creator/videos/${videoPostId}/view/${videoView.data.viewSessionId}/complete`, {
     method: "POST",
     cookie: samCookie,
   });
   assert.equal(duplicateVideoView.data.duplicate, true);
   const creatorAnalytics = await request("/api/creator/analytics", { cookie: alexCookie });
-  assert.equal(creatorAnalytics.data.qualified_views, 1);
+  assert.equal(creatorAnalytics.data.qualified_views, 0);
   assert.equal(creatorAnalytics.data.rewardsAreFunded, false);
   const nonAdminOverview = await request("/api/admin/creator/overview", { cookie: alexCookie });
   assert.equal(nonAdminOverview.status, 403);
@@ -544,7 +1027,7 @@ test("authenticates users and persists social and direct-message actions", async
   });
   assert.equal(nonAdminAgeVerification.status, 403);
 
-  const creatorEnvNames = ["ADMIN_USER_IDS", "PUBLIC_ORIGIN", "LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET", "PAYSTACK_SECRET_KEY", "PAYSTACK_CALLBACK_URL", "PAYSTACK_CURRENCY", "PAYSTACK_TRANSFER_ENABLED", "GIFT_COIN_PRICE_KOBO", "MIN_WITHDRAWAL_MINOR"];
+  const creatorEnvNames = ["ADMIN_USER_IDS", "PUBLIC_ORIGIN", "LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET", "PAYSTACK_SECRET_KEY", "PAYSTACK_CALLBACK_URL", "PAYSTACK_CURRENCY", "PAYSTACK_TRANSFER_ENABLED", "CREATOR_REWARD_BALANCES_RECONCILED", "GIFT_COIN_PRICE_KOBO", "MIN_WITHDRAWAL_MINOR"];
   const previousCreatorEnv = Object.fromEntries(creatorEnvNames.map((name) => [name, process.env[name]]));
   const originalCreatorFetch = globalThis.fetch;
   try {
@@ -575,6 +1058,19 @@ test("authenticates users and persists social and direct-message actions", async
       body: { minAccountAgeDays: 0, minFollowers: 0, minQualifiedViews: 1 },
     });
     assert.equal(creatorRules.status, 200);
+    const legacyQualifiedViewId = randomUUID();
+    const legacyCompletedAt = Date.now();
+    app.locals.db.prepare(`
+      INSERT INTO video_view_sessions (id, post_id, viewer_id, started_at, completed_at, qualified, risk_code, day_key)
+      VALUES (?, ?, ?, ?, ?, 1, '', ?)
+    `).run(
+      legacyQualifiedViewId,
+      videoPostId,
+      samId,
+      legacyCompletedAt - 10_000,
+      legacyCompletedAt,
+      new Date(legacyCompletedAt).toISOString().slice(0, 10),
+    );
     const applicationId = app.locals.db.prepare("SELECT id FROM creator_applications WHERE user_id = ?").get(alexId).id;
     const review = await request(`/api/admin/creator/applications/${applicationId}/review`, {
       method: "POST",
@@ -662,17 +1158,30 @@ test("authenticates users and persists social and direct-message actions", async
       method: "POST",
       cookie: alexCookie,
     });
-    assert.equal(allocation.status, 200);
-    assert.equal(allocation.data.allocatedMinor, 45000);
+    assert.equal(allocation.status, 503);
+    assert.match(allocation.data.error, /paused until playback can be verified/);
+    assert.equal(app.locals.db.prepare("SELECT COUNT(*) AS count FROM creator_reward_allocations WHERE fund_id = ?")
+      .get(revenue.data.fundId).count, 0);
+    assert.equal(app.locals.db.prepare("SELECT COUNT(*) AS count FROM creator_cash_ledger WHERE kind = 'video_reward'")
+      .get().count, 0);
     const repeatedAllocation = await request(`/api/admin/creator/revenue/${revenue.data.fundId}/allocate`, {
       method: "POST",
       cookie: alexCookie,
     });
-    assert.equal(repeatedAllocation.status, 409);
+    assert.equal(repeatedAllocation.status, 503);
+    app.locals.db.prepare(`
+      INSERT INTO creator_cash_ledger (id, user_id, kind, amount_minor, currency, status, source_type, source_id, created_at)
+      VALUES (?, ?, 'adjustment', 45000, 'NGN', 'confirmed', 'test_fixture', ?, ?)
+    `).run(randomUUID(), alexId, "withdrawal-test-funds", Date.now());
+    app.locals.db.prepare(`
+      INSERT INTO creator_cash_ledger (id, user_id, kind, amount_minor, currency, status, source_type, source_id, created_at)
+      VALUES (?, ?, 'video_reward', 10000, 'NGN', 'confirmed', 'test_fixture', ?, ?)
+    `).run(randomUUID(), alexId, "legacy-video-reward", Date.now());
     process.env.PAYSTACK_SECRET_KEY = "test-paystack-secret";
     process.env.PAYSTACK_CALLBACK_URL = "https://example.test/payment-complete";
     process.env.PAYSTACK_CURRENCY = "NGN";
     process.env.PAYSTACK_TRANSFER_ENABLED = "true";
+    process.env.CREATOR_REWARD_BALANCES_RECONCILED = "false";
     process.env.GIFT_COIN_PRICE_KOBO = "2";
     process.env.MIN_WITHDRAWAL_MINOR = "10000";
     globalThis.fetch = async (input, options) => {
@@ -770,6 +1279,17 @@ test("authenticates users and persists social and direct-message actions", async
       body: withdrawalBody,
     });
     assert.equal(withdrawalFromForm.status, 415);
+    const withdrawalWithUnreconciledRewards = await request("/api/creator/wallet/withdrawals", {
+      method: "POST",
+      cookie: alexCookie,
+      headers: { Origin: baseUrl },
+      body: withdrawalBody,
+    });
+    assert.equal(withdrawalWithUnreconciledRewards.status, 503);
+    assert.match(withdrawalWithUnreconciledRewards.data.error, /must be reconciled/);
+    assert.equal(app.locals.db.prepare("SELECT COUNT(*) AS count FROM withdrawals WHERE user_id = ?").get(alexId).count, 0);
+    assert.equal((await request("/api/creator/wallet", { cookie: alexCookie })).data.withdrawalConfigured, false);
+    process.env.CREATOR_REWARD_BALANCES_RECONCILED = "true";
     const withdrawal = await request("/api/creator/wallet/withdrawals", {
       method: "POST",
       cookie: alexCookie,
@@ -778,7 +1298,7 @@ test("authenticates users and persists social and direct-message actions", async
     });
     assert.equal(withdrawal.status, 202);
     assert.equal(withdrawal.data.status, "processing");
-    assert.equal((await request("/api/creator/wallet", { cookie: alexCookie })).data.availableMinor, 25000);
+    assert.equal((await request("/api/creator/wallet", { cookie: alexCookie })).data.availableMinor, 35000);
     const duplicateWithdrawal = await request("/api/creator/wallet/withdrawals", {
       method: "POST",
       cookie: alexCookie,
@@ -799,7 +1319,7 @@ test("authenticates users and persists social and direct-message actions", async
     assert.equal(transferWebhook.status, 200);
     const walletAfterPayout = await request("/api/creator/wallet", { cookie: alexCookie });
     assert.equal(walletAfterPayout.data.history[0].status, "completed");
-    assert.equal(walletAfterPayout.data.availableMinor, 25000);
+    assert.equal(walletAfterPayout.data.availableMinor, 35000);
   } finally {
     globalThis.fetch = originalCreatorFetch;
     for (const name of creatorEnvNames) {

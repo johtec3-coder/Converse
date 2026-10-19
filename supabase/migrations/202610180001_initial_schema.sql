@@ -1,5 +1,5 @@
 -- Initial PostgreSQL schema for Converse. Contains schema only, no user records.
--- Apply to a new Supabase project only after the application PostgreSQL adapter is complete.
+-- Apply only to a new, empty Supabase project after verifying the target.
 CREATE EXTENSION IF NOT EXISTS citext WITH SCHEMA extensions;
 SET search_path = public, extensions;
 
@@ -227,6 +227,14 @@ CREATE TABLE creator_reward_allocations (
     );
 
 CREATE TABLE follows (
+      follower_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      followed_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at BIGINT NOT NULL,
+      PRIMARY KEY (follower_id, followed_id),
+      CHECK (follower_id != followed_id)
+    );
+
+CREATE TABLE follow_requests (
       follower_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       followed_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       created_at BIGINT NOT NULL,
@@ -539,6 +547,8 @@ CREATE INDEX creator_cash_ledger_user ON creator_cash_ledger(user_id, status, cr
 
 CREATE INDEX follows_followed ON follows(followed_id);
 
+CREATE INDEX follow_requests_followed ON follow_requests(followed_id, created_at DESC);
+
 CREATE INDEX live_broadcasts_status ON live_broadcasts(status, started_at DESC);
 
 CREATE INDEX live_comments_stream ON live_comments(broadcast_id, created_at);
@@ -600,6 +610,7 @@ ALTER TABLE public.creator_cash_ledger ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.creator_revenue_funds ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.creator_reward_allocations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.follows ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.follow_requests ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.gift_orders ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.gift_wallet_ledger ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.live_broadcasts ENABLE ROW LEVEL SECURITY;

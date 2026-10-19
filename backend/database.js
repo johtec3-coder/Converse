@@ -117,6 +117,14 @@ export function openDatabase(databasePath = process.env.DATABASE_PATH || "backen
       CHECK (follower_id != followed_id)
     );
     CREATE INDEX IF NOT EXISTS follows_followed ON follows(followed_id);
+    CREATE TABLE IF NOT EXISTS follow_requests (
+      follower_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      followed_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (follower_id, followed_id),
+      CHECK (follower_id != followed_id)
+    );
+    CREATE INDEX IF NOT EXISTS follow_requests_followed ON follow_requests(followed_id, created_at DESC);
     CREATE TABLE IF NOT EXISTS likes (
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       post_id TEXT NOT NULL REFERENCES posts(id) ON DELETE CASCADE,

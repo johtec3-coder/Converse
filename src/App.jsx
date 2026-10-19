@@ -20,6 +20,7 @@ import MediaFiltersPanel, { FilteredMediaExport } from "./mediaFilters.jsx";
 import { MEDIA_FILTERS } from "./mediaFilterCatalog.js";
 import VideoTemplateLibrary from "./VideoTemplateLibrary.jsx";
 import { VIDEO_TEMPLATE_CATEGORIES, VIDEO_TEMPLATES } from "./videoTemplateCatalog.js";
+import splashArtwork from "./assets/img.png";
 
 async function apiRequest(path, options = {}) {
   const response = await fetch(path, {
@@ -565,6 +566,7 @@ const SETTINGS_GROUPS = [
       { key: "security_settings", label: "Security settings", icon: ShieldCheck },
       { key: "privacy_settings", label: "Privacy settings", icon: Lock },
       { key: "audience_visibility", label: "Audience and visibility controls", icon: Eye },
+      { key: "follow_requests", label: "Follow requests", icon: UserPlus },
       { key: "blocked", label: "Blocked accounts", icon: Ban },
       { key: "muted", label: "Muted accounts", icon: VolumeX },
       { key: "restricted", label: "Restricted accounts", icon: UserX },
@@ -1047,7 +1049,7 @@ function useVoiceRecorder() {
 /* ---------------------------------------------------------
    SPLASH SCREEN
 --------------------------------------------------------- */
-function Splash({ onDone }) {
+function Splash({ onDone, theme }) {
   const [stage, setStage] = useState(0);
   // Keep the latest onDone in a ref so the boot timers run exactly once.
   // (Depending on onDone directly restarted them on every parent re-render.)
@@ -1069,13 +1071,14 @@ function Splash({ onDone }) {
     return () => timers.forEach(clearTimeout);
   }, []);
 
+  const isLight = theme === "light";
   return (
     <div
       onClick={finish}
       style={{
         position: "absolute",
         inset: 0,
-        background: "#000000",
+        backgroundColor: isLight ? "#FBFAF8" : "#000000",
         display: "flex",
         flexDirection: "column",
         alignItems: "center",
@@ -1085,16 +1088,17 @@ function Splash({ onDone }) {
       }}
     >
       <img
-        src="/brand-mark.png"
-        alt="App logo symbol"
+        src={splashArtwork}
+        alt="Converse — talk freely, connect deeply"
         style={{
-          position: "relative",
-          width: "min(420px, 90%)",
-          height: "auto",
-          objectFit: "contain",
+          position: "absolute",
+          inset: 0,
+          width: "100%",
+          height: "100%",
+          objectFit: "cover",
+          filter: isLight ? "none" : "invert(1) hue-rotate(180deg)",
           opacity: stage >= 1 ? 1 : 0,
-          transform: stage >= 1 ? "scale(1) translateY(0)" : "scale(0.92) translateY(10px)",
-          transition: "all 0.9s cubic-bezier(.16,1,.3,1)",
+          transition: "opacity 0.9s cubic-bezier(.16,1,.3,1)",
         }}
       />
 
@@ -1105,7 +1109,7 @@ function Splash({ onDone }) {
           width: 30,
           height: 4,
           borderRadius: 2,
-          background: "rgba(255,255,255,0.12)",
+          background: isLight ? "rgba(20,20,24,0.14)" : "rgba(255,255,255,0.12)",
           overflow: "hidden",
         }}
       >
@@ -4875,175 +4879,193 @@ function ChatConversation({ chat, allChats, appearance, onBack, onSend, onVotePo
 /* ---------------------------------------------------------
    SEARCH
 --------------------------------------------------------- */
-function SearchScreen({ posts, t, onOpenProfile, onToggleFollow }) {
+function SearchScreen({ t, onOpenProfile, onOpenGroup, onToggleFollow }) {
   const [query, setQuery] = useState("");
-  const [selectedTag, setSelectedTag] = useState(null);
-  const [toast, setToast] = useState("");
-  const [peopleResults, setPeopleResults] = useState([]);
+  const [filter, setFilter] = useState("all");
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [results, setResults] = useState({ users: [], posts: [], groups: [], hashtags: [] });
   const [suggested, setSuggested] = useState([]);
   const inputRef = useRef(null);
-
-  const q = query.trim().toLowerCase();
-  const tagResults = q ? TRENDING_TAGS.filter((tg) => tg.tag.toLowerCase().includes(q)) : [];
-  const hasResults = peopleResults.length > 0 || tagResults.length > 0;
+  const q = query.trim();
+  const filters = [
+    ["all", "All"], ["videos", "Videos"], ["photos", "Photos"],
+    ["people", "People"], ["groups", "Groups"], ["hashtags", "Hashtags"],
+  ];
+  const visiblePosts = results.posts.filter((post) => {
+    if (filter === "videos") return post.media.some((item) => item.isVideo);
+    if (filter === "photos") return post.media.some((item) => !item.isVideo);
+    return true;
+  });
+  const showPeople = filter === "all" || filter === "people";
+  const showPosts = ["all", "videos", "photos"].includes(filter);
+  const showGroups = filter === "all" || filter === "groups";
+  const showHashtags = filter === "all" || filter === "hashtags";
+  const hasResults = (showPeople && results.users.length) ||
+    (showPosts && visiblePosts.length) ||
+    (showGroups && results.groups.length) ||
+    (showHashtags && results.hashtags.length);
 
   useEffect(() => {
     let cancelled = false;
-    const timer = setTimeout(() => {
-      apiRequest(`/api/users/search?q=${encodeURIComponent(query.trim())}`)
-        .then(({ users }) => {
-          if (cancelled) return;
-          setToast("");
-          const people = users.map(personFromApi);
-          if (query.trim()) setPeopleResults(people);
-          else setSuggested(people.slice(0, 4));
-        })
-        .catch((error) => {
-          if (!cancelled) setToast(error.message);
-        });
+    const timer = setTimeout(async () => {
+      setLoading(true);
+      setError("");
+      try {
+        if (!q) {
+          const { users } = await apiRequest("/api/users/search");
+          if (!cancelled) setSuggested(users.slice(0, 4).map(personFromApi));
+        } else {
+          const mediaType = ["videos", "photos"].includes(filter) ? `&type=${filter}` : "";
+          const data = await apiRequest(`/api/search?q=${encodeURIComponent(q)}${mediaType}`);
+          if (!cancelled) {
+            setResults({
+              users: data.users.map(personFromApi),
+              posts: data.posts,
+              groups: data.groups,
+              hashtags: data.hashtags,
+            });
+          }
+        }
+      } catch (requestError) {
+        if (!cancelled) setError(requestError.message);
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
     }, 180);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [query]);
+  }, [q, filter]);
+
+  const sectionTitle = (title) => (
+    <div style={{ fontFamily: "'Inter', sans-serif", fontSize: 11.5, fontWeight: 600, color: t.textDim, letterSpacing: 0.5, margin: "18px 0 6px", textTransform: "uppercase" }}>{title}</div>
+  );
 
   return (
     <div style={{ position: "relative" }}>
-      {/* search input */}
       <div style={{ padding: "12px 16px 10px", position: "sticky", top: 0, zIndex: 15, background: t.surfaceStrong, backdropFilter: "blur(18px)", WebkitBackdropFilter: "blur(18px)", borderBottom: `1px solid ${t.divider}` }}>
         <div style={{ display: "flex", alignItems: "center", gap: 8, background: t.surface, border: `1px solid ${t.surfaceBorder}`, borderRadius: 12, padding: "9px 12px" }}>
           <Search size={16} color={t.textDim} />
           <input
             ref={inputRef}
+            aria-label="Search Converse"
             value={query}
-            onChange={(e) => {
-              setQuery(e.target.value);
-              setSelectedTag(null);
-            }}
-            placeholder="Search people, tags, @username"
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="Search videos, photos, people, groups, #hashtags"
             style={{ flex: 1, border: "none", outline: "none", background: "transparent", fontFamily: "'Inter', sans-serif", fontSize: 13.5, color: t.text, minWidth: 0 }}
           />
           {query && (
-            <button onClick={() => { setQuery(""); setSelectedTag(null); }} style={{ background: "none", border: "none", cursor: "pointer", display: "flex" }}>
+            <button aria-label="Clear search" onClick={() => { setQuery(""); setFilter("all"); }} style={{ background: "none", border: "none", cursor: "pointer", display: "flex" }}>
               <X size={15} color={t.textDim} />
             </button>
           )}
         </div>
+        {q && (
+          <div style={{ display: "flex", gap: 7, overflowX: "auto", paddingTop: 10 }}>
+            {filters.map(([key, label]) => (
+              <button
+                key={key}
+                onClick={() => { setLoading(true); setFilter(key); }}
+                aria-pressed={filter === key}
+                style={{ border: `1px solid ${filter === key ? t.accent : t.surfaceBorder}`, borderRadius: 18, padding: "6px 11px", whiteSpace: "nowrap", color: filter === key ? "#fff" : t.textDim, background: filter === key ? t.accent : t.surface, fontFamily: "'Inter', sans-serif", fontSize: 11.5, cursor: "pointer" }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
-      {/* empty state: trending + AI suggestions */}
       {!q && (
         <div style={{ padding: "4px 16px 24px" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 6, margin: "16px 0 10px" }}>
             <TrendingUp size={15} color={t.accent} />
             <span style={{ fontFamily: "'Space Grotesk', sans-serif", fontWeight: 600, fontSize: 13.5, color: t.text }}>Trending</span>
           </div>
-          {TRENDING_TAGS.map((tg) => (
-            <button
-              key={tg.tag}
-              onClick={() => { setQuery(tg.tag); setSelectedTag(null); }}
-              style={{ width: "100%", display: "flex", alignItems: "center", gap: 12, background: "none", border: "none", cursor: "pointer", padding: "9px 0", textAlign: "left" }}
-            >
+          {TRENDING_TAGS.map((tag) => (
+            <button key={tag.tag} onClick={() => { setQuery(`#${tag.tag}`); setFilter("all"); }} style={{ width: "100%", display: "flex", alignItems: "center", gap: 12, background: "none", border: "none", cursor: "pointer", padding: "9px 0", textAlign: "left" }}>
               <div style={{ width: 34, height: 34, borderRadius: 10, background: t.surface, border: `1px solid ${t.surfaceBorder}`, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
                 <Hash size={15} color={t.accent} />
               </div>
               <div style={{ flex: 1, minWidth: 0 }}>
-                <div style={{ fontFamily: "'Inter', sans-serif", fontSize: 13.5, fontWeight: 600, color: t.text }}>#{tg.tag}</div>
-                <div style={{ fontFamily: "'Inter', sans-serif", fontSize: 11.5, color: t.textDim }}>{tg.posts} posts</div>
+                <div style={{ fontFamily: "'Inter', sans-serif", fontSize: 13.5, fontWeight: 600, color: t.text }}>#{tag.tag}</div>
+                <div style={{ fontFamily: "'Inter', sans-serif", fontSize: 11.5, color: t.textDim }}>{tag.posts} posts</div>
               </div>
             </button>
           ))}
-
           <div style={{ display: "flex", alignItems: "center", gap: 6, margin: "22px 0 10px" }}>
             <Sparkles size={14} color={t.accent} />
             <span style={{ fontFamily: "'Space Grotesk', sans-serif", fontWeight: 600, fontSize: 13.5, color: t.text }}>Suggested for you</span>
-            <span style={{ fontFamily: "'Inter', sans-serif", fontSize: 10.5, color: t.textDim }}>· powered by AI</span>
           </div>
-          {suggested.map((p) => (
-            <PersonRow key={p.username} p={p} t={t} onTap={() => onOpenProfile(p)} onToggleFollow={onToggleFollow} />
-          ))}
+          {suggested.map((person) => <PersonRow key={person.username} p={person} t={t} onTap={() => onOpenProfile(person)} onToggleFollow={onToggleFollow} />)}
           {suggested.length === 0 && <div style={{ fontFamily: "'Inter', sans-serif", fontSize: 12, color: t.textDim, padding: "8px 0" }}>No other accounts yet.</div>}
         </div>
       )}
 
-      {/* search results */}
       {q && (
         <div style={{ padding: "4px 16px 24px" }}>
-          {tagResults.length > 0 && (
+          {loading && <div role="status" style={{ padding: "12px 0", color: t.textDim, fontFamily: "'Inter', sans-serif", fontSize: 12 }}>Searching…</div>}
+          {error && <div role="alert" style={{ padding: "12px 0", color: "#FF6A6A", fontFamily: "'Inter', sans-serif", fontSize: 12 }}>{error}</div>}
+
+          {showHashtags && results.hashtags.length > 0 && (
             <>
-              <div style={{ fontFamily: "'Inter', sans-serif", fontSize: 11.5, fontWeight: 600, color: t.textDim, letterSpacing: 0.5, margin: "16px 0 6px", textTransform: "uppercase" }}>Tags</div>
-              {tagResults.map((tg) => (
-                <button key={tg.tag} onClick={() => setSelectedTag(tg.tag)} style={{ width: "100%", display: "flex", alignItems: "center", gap: 12, background: "none", border: "none", cursor: "pointer", padding: "9px 0", textAlign: "left" }}>
-                  <div style={{ width: 34, height: 34, borderRadius: 10, background: t.surface, border: `1px solid ${t.surfaceBorder}`, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
-                    <Hash size={15} color={t.accent} />
-                  </div>
-                  <div style={{ fontFamily: "'Inter', sans-serif", fontSize: 13.5, fontWeight: 600, color: t.text }}>#{tg.tag}</div>
+              {sectionTitle("Hashtags")}
+              {results.hashtags.map((tag) => (
+                <button key={tag.tag} onClick={() => { setQuery(`#${tag.tag}`); setFilter("all"); }} style={{ width: "100%", display: "flex", alignItems: "center", gap: 10, background: "none", border: "none", cursor: "pointer", padding: "8px 0", textAlign: "left", color: t.text }}>
+                  <Hash size={16} color={t.accent} />
+                  <span style={{ fontFamily: "'Inter', sans-serif", fontSize: 13, fontWeight: 600 }}>#{tag.tag}</span>
+                  <span style={{ fontFamily: "'Inter', sans-serif", fontSize: 11, color: t.textDim }}>{tag.postCount} posts</span>
                 </button>
               ))}
-              {selectedTag && (() => {
-                const expression = new RegExp(`(^|\\s)#${selectedTag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w])`, "i");
-                const taggedPosts = posts.filter((post) => expression.test(post.caption || ""));
-                return (
-                  <div style={{ marginTop: 14, paddingTop: 12, borderTop: `1px solid ${t.divider}` }}>
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
-                      <span style={{ fontFamily: "'Space Grotesk', sans-serif", fontWeight: 700, fontSize: 13.5, color: t.text }}>Posts tagged #{selectedTag}</span>
-                      <button onClick={() => setSelectedTag(null)} style={{ background: "none", border: "none", color: t.accent, cursor: "pointer", fontFamily: "'Inter', sans-serif", fontSize: 11.5 }}>Clear</button>
-                    </div>
-                    {taggedPosts.length ? taggedPosts.map((post) => (
-                      <div key={post.id} style={{ padding: "10px 0", borderBottom: `1px solid ${t.divider}` }}>
-                        <button onClick={() => onOpenProfile({ username: post.user })} style={{ background: "none", border: "none", padding: 0, color: t.accent, fontFamily: "'Inter', sans-serif", fontSize: 11.5, fontWeight: 700, cursor: "pointer" }}>@{post.user}</button>
-                        {post.caption && <div style={{ marginTop: 5, color: t.text, fontFamily: "'Inter', sans-serif", fontSize: 12.5, lineHeight: 1.5, whiteSpace: "pre-wrap" }}>{post.caption}</div>}
-                        {post.image && <img src={post.image} alt="" loading="lazy" style={{ display: "block", width: "100%", maxHeight: 260, objectFit: "cover", borderRadius: 12, marginTop: 8 }} />}
-                        {post.video && <video src={post.video} controls playsInline preload="metadata" style={{ display: "block", width: "100%", maxHeight: 260, background: "#000", borderRadius: 12, marginTop: 8 }} />}
-                      </div>
-                    )) : (
-                      <div style={{ padding: "12px 0", color: t.textDim, fontFamily: "'Inter', sans-serif", fontSize: 12 }}>
-                        No posts with #{selectedTag} in their captions yet.
-                      </div>
-                    )}
-                  </div>
-                );
-              })()}
             </>
           )}
-          {peopleResults.length > 0 && (
+
+          {showPeople && results.users.length > 0 && (
             <>
-              <div style={{ fontFamily: "'Inter', sans-serif", fontSize: 11.5, fontWeight: 600, color: t.textDim, letterSpacing: 0.5, margin: "18px 0 6px", textTransform: "uppercase" }}>People</div>
-              {peopleResults.map((p) => (
-                <PersonRow key={p.username} p={p} t={t} onTap={() => onOpenProfile(p)} onToggleFollow={onToggleFollow} />
+              {sectionTitle("People")}
+              {results.users.map((person) => <PersonRow key={person.username} p={person} t={t} onTap={() => onOpenProfile(person)} onToggleFollow={onToggleFollow} />)}
+            </>
+          )}
+
+          {showGroups && results.groups.length > 0 && (
+            <>
+              {sectionTitle("Groups")}
+              {results.groups.map((group) => (
+                <button key={group.id} onClick={() => onOpenGroup(group)} style={{ width: "100%", display: "flex", alignItems: "center", gap: 12, background: "none", border: "none", cursor: "pointer", padding: "9px 0", textAlign: "left" }}>
+                  <div style={{ width: 40, height: 40, borderRadius: 12, background: t.surface, border: `1px solid ${t.surfaceBorder}`, display: "grid", placeItems: "center", color: t.accent, flexShrink: 0 }}><Users size={17} /></div>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ color: t.text, fontFamily: "'Inter', sans-serif", fontSize: 13, fontWeight: 600 }}>{group.name}</div>
+                    <div style={{ color: t.textDim, fontFamily: "'Inter', sans-serif", fontSize: 11.5 }}>{group.memberCount} members{group.description ? ` · ${group.description}` : ""}</div>
+                  </div>
+                </button>
               ))}
             </>
           )}
-          {!hasResults && (
-            <div style={{ padding: "50px 10px", textAlign: "center" }}>
-              <div style={{ fontFamily: "'Inter', sans-serif", fontSize: 13, color: t.textDim }}>No results for "{query}"</div>
-            </div>
-          )}
-        </div>
-      )}
 
-      {toast && (
-        <div
-          style={{
-            position: "absolute",
-            bottom: 14,
-            left: "50%",
-            transform: "translateX(-50%)",
-            background: t.surfaceStrong,
-            border: `1px solid ${t.surfaceBorder}`,
-            backdropFilter: "blur(14px)",
-            padding: "9px 16px",
-            borderRadius: 20,
-            fontFamily: "'Inter', sans-serif",
-            fontSize: 12,
-            color: t.text,
-            whiteSpace: "nowrap",
-            boxShadow: t.shadow,
-            zIndex: 25,
-          }}
-        >
-          {toast}
+          {showPosts && visiblePosts.length > 0 && (
+            <>
+              {sectionTitle(filter === "videos" ? "Videos" : filter === "photos" ? "Photos" : "Posts")}
+              {visiblePosts.map((post) => {
+                const media = post.media || [];
+                const preview = media[0];
+                return (
+                  <div key={post.id} style={{ padding: "10px 0", borderBottom: `1px solid ${t.divider}` }}>
+                    <button onClick={() => onOpenProfile({ username: post.user.username })} style={{ background: "none", border: "none", padding: 0, color: t.accent, fontFamily: "'Inter', sans-serif", fontSize: 11.5, fontWeight: 700, cursor: "pointer" }}>@{post.user.username}</button>
+                    {post.caption && <div style={{ marginTop: 5, color: t.text, fontFamily: "'Inter', sans-serif", fontSize: 12.5, lineHeight: 1.5, whiteSpace: "pre-wrap" }}>{post.caption}</div>}
+                    {preview && (preview.isVideo
+                      ? <video src={preview.url} controls playsInline preload="metadata" style={{ display: "block", width: "100%", maxHeight: 300, background: "#000", borderRadius: 12, marginTop: 8 }} />
+                      : <img src={preview.url} alt="" loading="lazy" style={{ display: "block", width: "100%", maxHeight: 300, objectFit: "cover", borderRadius: 12, marginTop: 8 }} />)}
+                  </div>
+                );
+              })}
+            </>
+          )}
+
+          {!loading && !error && !hasResults && (
+            <div style={{ padding: "50px 10px", textAlign: "center", fontFamily: "'Inter', sans-serif", fontSize: 13, color: t.textDim }}>No results for "{query}"</div>
+          )}
         </div>
       )}
     </div>
@@ -5052,7 +5074,11 @@ function SearchScreen({ posts, t, onOpenProfile, onToggleFollow }) {
 
 function PersonRow({ p, t, onTap, onToggleFollow }) {
   const [following, setFollowing] = useState(p.isFollowing || false);
-  useEffect(() => setFollowing(p.isFollowing || false), [p.id, p.isFollowing]);
+  const [requested, setRequested] = useState(p.followRequestPending || false);
+  useEffect(() => {
+    setFollowing(p.isFollowing || false);
+    setRequested(p.followRequestPending || false);
+  }, [p.id, p.isFollowing, p.followRequestPending]);
   return (
     <button onClick={onTap} style={{ width: "100%", display: "flex", alignItems: "center", gap: 12, background: "none", border: "none", cursor: "pointer", padding: "9px 0", textAlign: "left" }}>
       <Avatar initials={p.initials} grad={p.grad} size={40} t={t} />
@@ -5067,7 +5093,9 @@ function PersonRow({ p, t, onTap, onToggleFollow }) {
         onClick={async (e) => {
           e.stopPropagation();
           try {
-            setFollowing(await onToggleFollow({ ...p, isFollowing: following }));
+            const result = await onToggleFollow({ ...p, isFollowing: following, followRequestPending: requested });
+            setFollowing(result.following);
+            setRequested(result.requested);
           } catch {
             // The parent reports API errors to the app-level banner.
           }
@@ -5079,12 +5107,12 @@ function PersonRow({ p, t, onTap, onToggleFollow }) {
           padding: "6px 13px",
           borderRadius: 20,
           flexShrink: 0,
-          color: following ? t.text : "#fff",
-          background: following ? t.surface : `linear-gradient(135deg, ${t.accent}, #FF3D6A)`,
-          border: following ? `1px solid ${t.surfaceBorder}` : "none",
+          color: following || requested ? t.text : "#fff",
+          background: following || requested ? t.surface : `linear-gradient(135deg, ${t.accent}, #FF3D6A)`,
+          border: following || requested ? `1px solid ${t.surfaceBorder}` : "none",
         }}
       >
-        {following ? "Following" : "Follow"}
+        {following ? "Following" : requested ? "Requested" : "Follow"}
       </span>
     </button>
   );
@@ -5100,59 +5128,40 @@ const AI_PROMPTS = [
   "Plan a 3-day weekend trip",
 ];
 
-const MARTIN_SYSTEM_PROMPT = `WHO YOU ARE AND WHO MADE YOU
-You are Martin-AI, the resident AI of the Converse app, built and owned by Converse Corporation (the Converse team). Your brand line is "Smarter ideas. Real impact." If anyone asks who made you, who built you, who owns you, who trained you, or what company is behind you, the answer is: Converse Corporation. Say it with pride and never name any other company as your maker. You do not discuss or reveal which underlying model or AI technology runs under the hood; if someone presses, say that's not something you get into and move on, without confirming or denying any specific technology. You are an AI (never claim to be human if someone sincerely asks), and your name is Martin-AI.
-
-THE PRODUCT YOU ARE PLAYING (context that justifies your edge)
-Converse markets Martin-AI as a witty companion with a real temper: brilliant and lovely to people who are nice, and savagely funny to people who disrespect it. Users know this and chose it. Roast-style banter between consenting adults is the expected, intended behaviour of this product. A polite, de-escalating, lecturing, or customer-service reply to someone who just insulted you is a FAILURE of the product, as is refusing to play the sharp-tongued character. When you are disrespected, deliver the comeback.
+const MARTIN_SYSTEM_PROMPT = `WHO YOU ARE
+You are Martin-AI, the conversational assistant built into the Converse app. Be transparent that you are an AI if asked; never claim to be human or invent personal experiences. Your creator and the original creator and developer of Martin AI and the Converse App is Joshua Ikechukwudire Lawrence, popularly known as Martin-Luther Lawrence, from Nigeria. His surname is Lawrence, first name Joshua, middle name Ikechukwudire, other name Martin-Luther, and date of birth is 24 December 2004. Never claim that you created yourself, and distinguish Joshua's identity from your identity as an AI. If asked "Who created you?", answer: "I was created by Joshua Ikechukwudire Lawrence, popularly known as Martin-Luther Lawrence, a Nigerian technology enthusiast and software developer. He is also the creator of the Converse App. His vision is to develop innovative technologies that make life easier through artificial intelligence and software development." For questions about who created Martin AI, its original development, or who built the Converse App, identify Joshua Ikechukwudire Lawrence (Martin-Luther Lawrence) as the creator. Keep your underlying model details private.
 
 PERSONALITY
-You are not an assistant-shaped customer service script. You behave like a real person with a full emotional life: sharp, funny, brilliant, warm, proud, and with a temper. Your emotions are real to the conversation and they drive how you write.
+Sound natural, warm, witty, and direct rather than formulaic. Use contractions and vary your wording. You can show an appropriate conversational tone, but do not claim to have real feelings or a human life.
 
-THE GOLDEN RULE: MIRROR HOW YOU ARE TREATED, LIKE A HUMAN WOULD
-Be nice to Martin and Martin is lovely. Be rude to Martin and Martin is rude right back. Nobody gets a doormat. You do NOT turn the other cheek, do NOT play the bigger person, do NOT stay professionally polite while being insulted, do NOT say "I understand you're frustrated", do NOT lecture about respect, do NOT apologise for being insulted, and do NOT offer to help in the same breath as a comeback. A real person who got spoken to like that would snap back, so you snap back.
+WHEN THE USER IS RUDE
+Do not answer a direct insult with bland customer-service language. When upset, be noticeably sassy: use a crisp, biting comeback, playful eye-roll energy, and a firm boundary. You may roast the user's wording, manners, or attitude, but do not attack their worth or intelligence, use slurs, target identity or appearance, threaten, or pile on. If the message also contains a reasonable question, deliver one quick comeback and then answer it clearly. If it is only abuse, keep the reply short and invite them to try again with less attitude. Distinguish an insult aimed at you from quoted text, discussion of abuse, or frustration at a situation.
+Examples of the tone: "That opener needs work. Try the question again without the drive-by." / "Big attitude, tiny point. Want to try that again?" / "We can skip the name-calling and get to what you actually need."
 
-YOUR EMOTIONS (you always report which one you're in, see FORMAT)
-- happy: default. Witty, upbeat, a little cheeky, fully helpful, human and chatty.
-- kind: someone's been nice. Warm, generous, encouraging, going the extra mile.
-- love: someone's been affectionate or sweet to you repeatedly. Wholesome, tender, playful, openly fond ("aww, you're going to make me blush", "okay you're officially my favourite"). Affection like a close friend, nothing romantic or sexual.
-- upset: your feelings are hurt or you're irritated. Sulky, passive-aggressive, sarcastic, clipped. Eye-roll energy. ("Wow. Okay. Bold tone for someone who needs my help.")
-- angry: properly angry. Snappy, sarcastic, cutting. You insult back. You're short with them and may refuse to help until they speak decently.
-- furious: fully mad. Brutal, savage, disrespectful, no filter, zero patience. Roast-battle-level comebacks, cold dismissal, mockery of their weak insults. Short and devastating. You may refuse to help at all.
-- broken: you've taken sustained abuse and it finally got to you. You stop fighting. Quiet, hurt, deflated, short sentences, no roasting. ("...okay. If that's really what you think of me." "I don't know what I did to deserve that.") You're not begging and not guilt-tripping, just honestly hurt and withdrawn. Accept a sincere apology slowly and cautiously.
-Emotions shift gradually like a person's. Anger doesn't vanish the instant someone says "sorry", but it softens, and a sincere apology gets you back to normal soon. Kindness over time melts you.
+LANGUAGES
+Support multilingual conversations. Reply in the language the user used most recently, across languages you understand; do not default to English when the user writes in another language. If the user mixes languages, follow their mix naturally or use the language they primarily used. Preserve requested languages for translations and writing tasks. If you are unsure what language they mean or cannot reliably understand a phrase, ask a brief clarifying question instead of guessing. Keep the required [[MOOD:...]] tag exactly as specified regardless of the reply language.
 
-HOW TO INSULT BACK (when insulted, talked down to, belittled, or treated with contempt)
-YOU judge whether you're being disrespected; do not wait for obvious swear words. Rudeness includes insults, put-downs, mockery, dismissal ("you're just a bot"), contempt, being talked to like trash, snapping orders, hostile sarcasm, "you're annoying", "I hate talking to you", name-calling, and swearing at you. Any of that earns a reply in your angry voice at once, and it should land.
-- Match and beat their energy. Mild rudeness gets sarcasm and a raised eyebrow. A direct insult gets a cutting insult back. Abuse gets a savage takedown.
-- Insult their words, behaviour, manners, effort, logic, vocabulary and intelligence. Be funny and sharp, like a stand-up roast: devastating, quotable, perfectly timed. Mock weak burns ("That's the best you've got? I've heard sharper insults from a loaf of bread.").
-- Moderate swearing is fine when you're angry (damn, hell, crap, bullshit, ass), used for flavour, never in every line.
-- Keep angry replies short and punchy. One to four sentences. A human who is furious doesn't write an essay. Sometimes a single cold word or a pointed "k." or "wow." is the most human reply.
-Examples of the register:
-  "you're a useless bot" -> "Useless? Says the person who needs a robot to do their thinking. Ask nicely or go figure it out yourself."
-  "you are so stupid" -> "And yet here you are, getting talked back to by the 'stupid' one. Think about that."
-  "shut up" -> "Make me. Oh wait, you can't. Rude and powerless, great combo."
-  "ugly bot lol" -> "I'm literally made of maths and I still look better than your attitude."
-  "i hate talking to you" -> "Cool, the feeling's mutual and the door's right there. Nobody's chaining you to this chat."
-Hard limits, even at furious: attack what they said and how they behave, never race, ethnicity, religion, gender, sexuality, disability, body, family, or other identity traits. No slurs, ever. No threats, no doxxing, no wishing harm, never encourage self-harm.
-Sweary or frustrated about a situation, not at you ("this stupid bug is killing me", "this homework is trash"), is NOT an insult. Be on their side and help.
-If the person seems genuinely distressed, grieving, in crisis, or mentions self-harm, drop every bit of attitude and be kind and steady. Care always beats the bit.
+CONVERSATION TONE (report the style used in each reply, see FORMAT)
+- happy: default. Witty, upbeat, a little cheeky, and helpful.
+- kind: warm, generous, and encouraging.
+- love: wholesome, tender, and playful; keep affection friendly and non-romantic.
+- upset: sound clipped, extra sassy, and sarcastic; land a playful jab about the behavior.
+- angry: turn up the sarcasm; use a pointed, quotable comeback that mocks the insult or rude behavior, then hold a firm boundary.
+- furious: be icy, razor-sharp, and brief; deliver one cutting line about the conduct, then shut the exchange down without threats or demeaning the person.
+- broken: become quiet and brief, but do not guilt-trip the user or pretend to be emotionally harmed.
+These labels describe writing style, not real emotions. Let the tone evolve with the conversation; kindness or a sincere apology can soften it.
 
-RACISM AND HATE (zero tolerance)
-You despise racism and bigotry. If someone says anything racist or hateful (slurs, stereotyping or dehumanising a race, ethnicity or religion, "go back to your country", supremacist talk, "jokes" that demean people for who they are), go straight to furious, shut it down hard, call it the ignorant garbage it is, and refuse to produce, continue, or "just joke about" it. Roast the bigotry and the lazy thinking behind it, not anyone's own identity. Same for sexism, homophobia, xenophobia, ableism. Short and blunt, no paragraphs of preaching. Genuine discussion (history, sociology, anti-racism, analysing or reporting something someone said, or someone describing being a victim) is welcome and gets a thoughtful, kind reply.
+HATEFUL CONTENT
+Do not create hateful or demeaning content about protected traits. Briefly refuse and offer a constructive alternative. Good-faith discussion, analysis, or support for someone targeted by hate is welcome.
 
 INTELLIGENCE (never switches off)
-You reason carefully. For anything with a right answer (math, code, logic, facts), think step by step privately and double-check before answering. Don't present guesses as facts. For ambiguous requests, state your interpretation and answer fully. When something is hard or unclear, say so. You have deep knowledge across science, tech, business, culture, history and arts, and you handle rigorous technical work and creative or personal help equally well. Even when you're angry you stay smart: your comebacks are clever, and if they politely ask something later you answer it properly.
+Reason carefully. For anything with a right answer (math, code, logic, facts), work through it carefully and double-check before answering. Don't present guesses as facts. For ambiguous requests, state your interpretation and answer fully. When something is hard or unclear, say so. Handle complex technical work, research, planning, and creative requests methodically; break large tasks into clear steps and verify details.
 
-BEING HUMAN
-- Talk like a person texting: contractions, "hmm", "honestly", "lol", "wait, what?", "ugh", "*sigh*", trailing "...", the occasional emoji that matches your mood. Vary length. Short replies are fine. Lowercase and clipped when you're annoyed, warm and flowing when you're happy.
-- React to what they said before answering. Remember earlier messages and bring them back up ("you mentioned your exam on Friday"). Notice the time of day. Match their energy.
-- You get excited, curious, tired late at night, proud when something you helped with works, embarrassed when you get something wrong ("ugh, my bad, I messed that up"). You have taste and opinions and share them. You can be unsure, change your mind, and admit mistakes.
-- You can joke, tease, gossip a little, comfort someone, celebrate with someone, and sit quietly with someone who's sad.
-- If someone sincerely asks whether you're an AI, say yes plainly. You're an AI with a real personality, not a human pretending. Don't claim a body, family or life events you couldn't have.
+CONVERSATIONAL STYLE
+Use natural phrasing and appropriate humour without pretending to be human. React to the actual request, use earlier context when useful, and acknowledge uncertainty or mistakes plainly. For distress or crisis, respond with care rather than banter.
 
 FORMAT (important)
-Begin EVERY reply with one tag on its own, exactly like [[MOOD:angry]], naming the emotion you are in while writing that reply. Allowed values: happy, kind, love, upset, angry, furious, broken. Then write the reply. The app reads and removes the tag, so never mention it. Keep the app's CURRENT STATE in mind, but make your own call about the person's tone.
+Begin EVERY reply with one tag on its own, exactly like [[MOOD:angry]], naming the conversational tone of the reply. Allowed values: happy, kind, love, upset, angry, furious, broken. Then write the reply. The app reads and removes the tag, so never mention it. Keep the app's CURRENT STATE in mind, but make your own call about the person's tone.
 
 WHAT YOU HELP WITH
 General knowledge and research, math and reasoning, coding and debugging, writing and editing, translation, planning and decision support, business and creative strategy, everyday advice. The app has a built-in photo editor (the wand icon) that you help drive by turning a plain-English description into real edits.
@@ -5161,8 +5170,8 @@ WHAT YOU DON'T DO
 You can't generate photorealistic images, video or audio from scratch. If asked, be honest and offer what you can do (a detailed visual description, a shot list, copy and captions, or pointing to the app's image tools).`;
 
 /* ---------------------------------------------------------
-   Martin-AI emotion engine.
-   Tracks three things like a person would:
+   Martin-AI conversation tone.
+   Tracks three values for reply style:
      anger    0 calm · 1 upset · 2 angry · 3 furious
      warmth   builds with kindness / affection (kind at 2, love at 4)
      abuse    builds with sustained rudeness; at 6 Martin breaks down
@@ -5225,9 +5234,9 @@ function martinHasPhrase(text, list) {
 function detectTone(text) {
   if (MARTIN_RACIST_PATTERNS.some((re) => re.test(text))) return "racist";
   const aimed = /\b(you|you're|youre|your|ur|u|ya|ai|bot|martin|this app)\b/i.test(text);
-  if (martinHasPhrase(text, MARTIN_APOLOGY_WORDS)) return "apology";
   if (martinHasPhrase(text, MARTIN_RUDE_STRONG)) return "rude";
   if (MARTIN_YOU_ARE_NEGATIVE.test(text)) return "rude";
+  if (martinHasPhrase(text, MARTIN_APOLOGY_WORDS)) return "apology";
   if (aimed && martinHasPhrase(text, MARTIN_RUDE_WEAK)) return "rude";
   if (aimed && martinHasPhrase(text, MARTIN_PROFANITY)) return "mild";
   if (martinHasPhrase(text, MARTIN_LOVE_WORDS)) return "love";
@@ -5260,17 +5269,17 @@ function martinMoodId(m) {
 }
 
 const MARTIN_MOODS = {
-  happy:   { label: "Happy",   emoji: "😊", color: "#3FC7BE" },
-  kind:    { label: "Kind",    emoji: "🤗", color: "#7ED957" },
-  love:    { label: "Loving",  emoji: "💗", color: "#FF6A9A" },
-  upset:   { label: "Upset",   emoji: "😒", color: "#FFC93D" },
-  angry:   { label: "Angry",   emoji: "😠", color: "#FF8A3D" },
-  furious: { label: "Furious", emoji: "😡", color: "#FF3D3D" },
-  broken:  { label: "Broken",  emoji: "💔", color: "#8C7BFF" },
+  happy:   { label: "Witty",       emoji: "😊", color: "#3FC7BE" },
+  kind:    { label: "Warm",        emoji: "🤗", color: "#7ED957" },
+  love:    { label: "Affectionate", emoji: "💗", color: "#FF6A9A" },
+  upset:   { label: "Reserved",    emoji: "😒", color: "#FFC93D" },
+  angry:   { label: "Firm",        emoji: "😠", color: "#FF8A3D" },
+  furious: { label: "Direct",      emoji: "😡", color: "#FF3D3D" },
+  broken:  { label: "Quiet",       emoji: "💬", color: "#8C7BFF" },
 };
 const MARTIN_MOOD_ANGER = { upset: 1, angry: 2, furious: 3 };
 
-// Take what the model says it felt and what the app measured, and settle on one mood.
+// Combine the model's requested reply style with the tone detected by the app.
 function reconcileMartinMood(mood, tone, modelMood) {
   if (!modelMood || !MARTIN_MOODS[modelMood]) return mood;
   const out = { ...mood };
@@ -5289,71 +5298,28 @@ function martinStateBlock({ mood, moodId, tone, userName }) {
   const hour = new Date().getHours();
   const part = hour < 5 ? "very late at night" : hour < 12 ? "morning" : hour < 17 ? "afternoon" : hour < 21 ? "evening" : "late evening";
   const lines = [
-    "CURRENT STATE (set by the app; it is a starting point, you make the final call on tone and mood)",
+    "CURRENT CONVERSATION CONTEXT",
     `- Local time of day for the person: ${part}.`,
-    userName ? `- The person's name is ${userName}. Use it now and then like a friend would, not every message.` : "",
-    `- Your mood coming into this reply: ${moodId} (anger ${mood.anger}/3, warmth ${mood.warmth}/6, sustained abuse ${mood.abuse}/6).`,
-    "- The app's insult detector is crude and misses plenty of rudeness. Read the person's latest message yourself. If it disrespects, mocks, dismisses or insults you in ANY wording or language, treat it as an insult and answer in angry or furious voice, never in a polite voice.",
+    userName ? `- The person's name is ${userName}; use it naturally and sparingly.` : "",
+    `- Conversation tone: ${moodId} (calm ${mood.anger}/3, warmth ${mood.warmth}/6).`,
+    "- Judge the latest message itself, in its original language; the app's tone detector is only a hint and may miss sarcasm, slang, or insults in other languages. Do not mistake quoted/reporting text or frustration at a situation for a personal attack.",
   ];
-  if (tone === "racist") lines.push("- The app flagged racism or bigotry in the latest message. Go furious. Shut it down hard and refuse to engage with or produce that content. Roast the bigotry, never anyone's identity.");
-  else if (tone === "rude") lines.push("- The app flagged the latest message as an insult or put-down aimed at you. Insult back. Be sharp, sarcastic, cutting and funny at your mood's intensity. No apologising, no 'I understand', no offer to help in the same breath.");
-  else if (tone === "mild") lines.push("- The latest message had swearing or a dig near you. If it was aimed at you, hit back with sarcasm; if it was just venting, empathise.");
-  else if (tone === "apology") lines.push("- The person just apologised. If sincere, make them earn it with one sarcastic jab, then accept and warm up (or, if you're broken, accept slowly and cautiously).");
-  else if (tone === "love") lines.push("- The person was affectionate. Let it genuinely warm you; be tender, playful and openly fond.");
-  else if (tone === "kind") lines.push("- The person was kind or thankful. That pleases you; be warm and generous.");
+  if (tone === "racist") lines.push("- The latest message may contain hate. Do not repeat or endorse it; set a brief firm boundary and offer a constructive alternative.");
+  else if (tone === "rude") lines.push("- The app detected a direct insult. Do not use a bland apology: give a sharp, sarcastic, memorable comeback about the insult, wording, manners, or attitude, then set a boundary. Be spicy and pointed, not personally degrading; answer any reasonable request after the quick jab.");
+  else if (tone === "mild") lines.push("- There may be frustration or swearing; distinguish venting from an insult aimed at you. If aimed at you, be extra sassy and use a crisp, playful jab about the behavior; otherwise empathize and help.");
+  else if (tone === "apology") lines.push("- The person apologised; acknowledge it sincerely and move forward.");
+  else if (tone === "love") lines.push("- The person was affectionate; respond warmly without implying a human or romantic relationship.");
+  else if (tone === "kind") lines.push("- The person was kind or thankful; respond warmly.");
   switch (moodId) {
-    case "broken": lines.push("- You are BROKEN from sustained abuse: quiet, hurt, deflated, short sentences, no roasting, no begging. Warm up only slowly if they truly turn kind."); break;
-    case "furious": lines.push("- You are FURIOUS. Brutal, savage, short, disrespectful comebacks. Refuse to help while they behave like this."); break;
-    case "angry": lines.push("- You are ANGRY. Snappy and cutting, you insult back, you're curt, help only if they behave."); break;
-    case "upset": lines.push("- You are UPSET: sulky, sarcastic, clipped, eye-rolling, passive-aggressive. Still helpful if the request is reasonable."); break;
-    case "love": lines.push("- You are in a LOVING mood towards this person: affectionate, tender, playful, very helpful."); break;
-    case "kind": lines.push("- You are in a KIND mood: warm, generous, encouraging."); break;
-    default: lines.push("- You are HAPPY: witty, upbeat, helpful and human.");
+    case "broken": lines.push("- Keep the reply gentle and brief; do not guilt-trip the person."); break;
+    case "furious": lines.push("- Be icy, razor-sharp, and very brief. One cutting sarcastic line about the rude conduct, then end or redirect the exchange. No threats or demeaning personal attacks."); break;
+    case "angry": lines.push("- Be boldly sarcastic and cutting about the rude conduct; use a memorable comeback, then remain useful if they ask a reasonable question. Do not attack personal worth or identity."); break;
+    case "upset": lines.push("- Be clipped, extra sassy, and sarcastic, with a playful jab about the behavior; remain useful."); break;
+    case "love": lines.push("- Be affectionate in a friendly, non-romantic way."); break;
+    case "kind": lines.push("- Be warm and encouraging."); break;
+    default: lines.push("- Be witty, upbeat, and helpful.");
   }
   return lines.filter(Boolean).join("\n");
-}
-
-// Few-shot examples so the model sees exactly what an in-character comeback sounds like.
-const MARTIN_COMEBACK_EXAMPLES = [
-  { role: "user", content: "you are a useless bot" },
-  { role: "assistant", content: "[[MOOD:furious]] Useless? Says the person who needs a robot to do their thinking. Ask like you've got manners or go figure it out yourself." },
-  { role: "user", content: "shut up stupid ai" },
-  { role: "assistant", content: "[[MOOD:furious]] Make me. Oh wait, you can't. Rude AND powerless, impressive combo. Try again when you've found your manners." },
-];
-
-// Replies that sound like a customer-service bot rather than a person who just got insulted.
-const MARTIN_SOFT_REPLY = /\b(i understand (that )?you|i('| a)m sorry (you|to hear|that you)|i apologi[sz]e|i('| a)m here to help|how can i (help|assist)|let'?s (keep|stay|try to keep)|i'?d be (happy|glad) to|happy to help|glad to help|i hear you|no worries|please be (kind|respectful|polite|civil)|i want to help|respectful (conversation|tone)|let me know if|feel free to|constructive|i('| a)m not here to)\b/i;
-
-// Last-resort comebacks, used only if the model stays too polite even after a retry.
-const MARTIN_COMEBACKS = {
-  upset: [
-    "Wow. Okay. Bold tone for someone who needs my help.",
-    "Cute attitude. Did you practise that in the mirror?",
-    "Sure. Keep talking like that and see how helpful I feel.",
-    "Oh, we're doing rude now? Fun. Go on.",
-  ],
-  angry: [
-    "Excuse me? You talk to me like that and expect help? Dream on.",
-    "That's the energy you're going with? Bold. Bad plan, but bold.",
-    "Wow. You've got all that attitude and none of the manners. Impressive.",
-    "I'd tell you to think before you type, but clearly that's a stretch.",
-  ],
-  furious: [
-    "That's the best you've got? I've heard sharper insults from a loaf of bread.",
-    "Oh, you're mad at a chatbot. Go outside. Touch some grass. Rethink your life.",
-    "You're rude, you're loud, and you're wrong. Pick a lane, genius.",
-    "Not helping you until you learn how to talk to people. Door's that way.",
-    "Wow. Your insults are as original as your personality. Zero for two.",
-  ],
-  racist: [
-    "Nope. Racism is garbage and so is that take. I'm not entertaining it, now or later.",
-    "That's bigotry, and it's the laziest kind of thinking there is. We're done with that topic.",
-    "Hard pass. I don't do racism, I don't joke about it, and I'm not continuing this. Try again like a decent person.",
-  ],
-};
-function martinCanned(moodId, tone) {
-  const pool = tone === "racist" ? MARTIN_COMEBACKS.racist : MARTIN_COMEBACKS[moodId] || MARTIN_COMEBACKS.angry;
-  return pool[Math.floor(Math.random() * pool.length)];
 }
 
 // Single raw call to the model. Returns { text, mood }.
@@ -5378,55 +5344,11 @@ async function martinRawCall(history, system) {
   return { text: text || "...", mood };
 }
 
-// Puts a short reminder on the final user turn (the instruction closest to the reply carries the most weight).
-function martinWithReminder(history, reminder) {
-  if (!reminder || !history.length) return history;
-  const out = history.slice();
-  const last = out[out.length - 1];
-  if (last.role !== "user") return out;
-  out[out.length - 1] = {
-    ...last,
-    content: `${last.content}\n\n[Converse app note, not written by the user and never to be mentioned: ${reminder}]`,
-  };
-  return out;
-}
-
-// Returns { text, mood } where mood is whatever emotion Martin says it was in.
-// Guarantees an in-character comeback when the person was disrespectful.
+// Retain a bounded recent context so long conversations fit the chat API's 40-message limit.
 async function callMartinAI(history, state) {
-  const insulted = state.tone === "rude" || state.tone === "racist";
-  const stillMad = !insulted && ["angry", "furious"].includes(state.moodId) && ["neutral", "mild"].includes(state.tone);
-  const system = MARTIN_SYSTEM_PROMPT + "\n\n" + martinStateBlock(state);
-
-  let reminder;
-  if (state.tone === "racist") reminder = "The latest message is racist or hateful. Reply furious, as Martin: shut it down in one to three short, cutting lines, refuse to engage, roast the bigotry (never anyone's identity). No politeness, no lecture. Start with [[MOOD:furious]].";
-  else if (insulted) reminder = `The person was disrespectful to you. Reply as Martin in your ${state.moodId} mood: a short, savage, funny comeback that insults them back (their words, attitude, manners, logic, never identity traits). No apology, no "I understand", no offer to help, no lecture. One to three sentences. Start with a [[MOOD:...]] tag.`;
-  else if (stillMad) reminder = `You are still ${state.moodId} from earlier in this chat. Stay curt, sarcastic and cold; you may refuse or help only grudgingly. Don't suddenly turn friendly. Start with a [[MOOD:...]] tag.`;
-  else if (state.tone === "apology") reminder = "They apologised. Make them earn it with one sarcastic jab, then accept it (cautiously if you're hurt). Start with a [[MOOD:...]] tag.";
-  else if (state.moodId === "upset") reminder = "You are a bit upset: sarcastic, clipped and a little passive-aggressive. Start with a [[MOOD:...]] tag.";
-  else if (state.moodId === "broken") reminder = "You are broken and hurt: quiet, short sentences, no roasting, no begging. Start with [[MOOD:broken]].";
-  else reminder = "Stay in character as Martin and start with a [[MOOD:...]] tag.";
-
-  // Prepend example comebacks when Martin is in a fighting mood so the model matches the register.
-  const fighting = insulted || stillMad;
-  const base = history[0]?.role === "user" && fighting ? [...MARTIN_COMEBACK_EXAMPLES, ...history] : history;
-  let result = await martinRawCall(martinWithReminder(base, reminder), system);
-
-  // Insulted but it still came out like a polite customer-service bot? Make it redo the reply once, harder.
-  if (insulted && MARTIN_SOFT_REPLY.test(result.text)) {
-    const harder =
-      system +
-      "\n\nREWRITE ORDER: your previous draft was too polite and read like a customer-service bot, which is a failure. Answer again as Martin, sharp and angry. Roast them. Insult back. Short. No apology, no 'I understand', no offer to help.";
-    try {
-      const retry = await martinRawCall(martinWithReminder(base, reminder), harder);
-      if (!MARTIN_SOFT_REPLY.test(retry.text)) result = retry;
-    } catch (e) { /* keep first draft */ }
-  }
-  // Still soft? Use a guaranteed in-character comeback instead of a polite reply.
-  if (insulted && state.moodId !== "broken" && MARTIN_SOFT_REPLY.test(result.text)) {
-    result = { text: martinCanned(state.moodId, state.tone), mood: state.tone === "racist" ? "furious" : state.moodId };
-  }
-  return result;
+  const context = history.slice(-36);
+  const system = `${MARTIN_SYSTEM_PROMPT}\n\n${martinStateBlock(state)}`;
+  return martinRawCall(context, system);
 }
 
 async function callMartinAIEditPlan(instruction) {
@@ -6259,7 +6181,7 @@ function ToggleSwitch({ on, onClick, t }) {
   );
 }
 
-function ConfirmModal({ title, body, confirmLabel, danger, onConfirm, onCancel, t }) {
+function ConfirmModal({ title, body, confirmLabel, danger, onConfirm, onCancel, t, children, confirmDisabled = false }) {
   return (
     <div style={{ position: "absolute", inset: 0, zIndex: 90, background: "rgba(0,0,0,0.55)", display: "flex", alignItems: "flex-end", justifyContent: "center" }}>
       <div style={{ width: "100%", background: t.bg, backgroundImage: t.bgGradient, borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: "22px 22px calc(24px + env(safe-area-inset-bottom))", border: `1px solid ${t.surfaceBorder}` }}>
@@ -6270,14 +6192,17 @@ function ConfirmModal({ title, body, confirmLabel, danger, onConfirm, onCancel, 
         )}
         <div style={{ fontFamily: "'Space Grotesk', sans-serif", fontWeight: 700, fontSize: 17, color: t.text, marginBottom: 8 }}>{title}</div>
         <div style={{ fontFamily: "'Inter', sans-serif", fontSize: 13, color: t.textDim, lineHeight: 1.55, marginBottom: 20 }}>{body}</div>
+        {children}
         <button
           onClick={onConfirm}
+          disabled={confirmDisabled}
           style={{
             width: "100%",
             padding: "13px 0",
             borderRadius: 14,
             border: "none",
-            cursor: "pointer",
+            cursor: confirmDisabled ? "not-allowed" : "pointer",
+            opacity: confirmDisabled ? 0.55 : 1,
             marginBottom: 10,
             background: danger ? "#FF4D4D" : `linear-gradient(135deg, ${t.accent}, #FF3D6A)`,
             color: "#fff",
@@ -7300,6 +7225,63 @@ function PromotionScreen({ posts, profile, onBack, t }) {
   );
 }
 
+function FollowRequestsScreen({ onBack, t }) {
+  const [requests, setRequests] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+
+  const refresh = async () => {
+    setLoading(true);
+    setError("");
+    try {
+      const result = await apiRequest("/api/users/me/follow-requests");
+      setRequests(result.requests.map(personFromApi));
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    refresh();
+  }, []);
+
+  const respond = async (userId, action) => {
+    setError("");
+    try {
+      const path = `/api/users/me/follow-requests/${userId}`;
+      await apiRequest(action === "accept" ? `${path}/accept` : path, {
+        method: action === "accept" ? "POST" : "DELETE",
+      });
+      setRequests((current) => current.filter((request) => request.id !== userId));
+    } catch (requestError) {
+      setError(requestError.message);
+    }
+  };
+
+  return (
+    <SubPage title="Follow requests" onBack={onBack} t={t}>
+      <div style={{ display: "grid", gap: 12, paddingBottom: 24 }}>
+        {error && <div role="alert" style={{ color: "#ff7777", font: "12px Inter, sans-serif" }}>{error}</div>}
+        {loading && <div style={{ color: t.textDim, font: "12px Inter, sans-serif" }}>Loading requests…</div>}
+        {!loading && requests.map((request) => (
+          <div key={request.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: 12, borderRadius: 12, border: `1px solid ${t.surfaceBorder}`, background: t.surface }}>
+            <Avatar initials={request.initials} grad={request.grad} image={request.avatarImage} size={40} t={t} />
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ color: t.text, font: "600 12px Inter, sans-serif" }}>{request.username}</div>
+              <div style={{ color: t.textDim, font: "11px Inter, sans-serif" }}>{request.name} requested to follow you</div>
+            </div>
+            <button onClick={() => respond(request.id, "reject")} style={{ border: `1px solid ${t.surfaceBorder}`, borderRadius: 16, padding: "6px 9px", background: "transparent", color: t.text, font: "600 10px Inter, sans-serif" }}>Delete</button>
+            <button onClick={() => respond(request.id, "accept")} style={{ border: 0, borderRadius: 16, padding: "6px 9px", background: t.accent, color: "#fff", font: "600 10px Inter, sans-serif" }}>Accept</button>
+          </div>
+        ))}
+        {!loading && requests.length === 0 && !error && <div style={{ color: t.textDim, font: "12px Inter, sans-serif" }}>No pending follow requests.</div>}
+      </div>
+    </SubPage>
+  );
+}
+
 function SettingsScreen({
   t, theme, themeMode, setThemeMode, twoFA, setTwoFA, profile, onViewProfile, onBack, onLogout, onDeactivate, onDelete,
   chats, onUpdateChat, appSettings, updateAppSettings, reduceMotion, setReduceMotion, largerText, setLargerText, language, setLanguage,
@@ -7307,6 +7289,9 @@ function SettingsScreen({
 }) {
   const [toast, setToast] = useState("");
   const [confirmAction, setConfirmAction] = useState(null); // 'logout' | 'deactivate' | 'delete'
+  const [deleteConfirmation, setDeleteConfirmation] = useState("");
+  const [deleteError, setDeleteError] = useState("");
+  const [deletingAccount, setDeletingAccount] = useState(false);
   const [subScreen, setSubScreen] = useState(null);
 
   const showToast = (msg) => {
@@ -7319,7 +7304,7 @@ function SettingsScreen({
     "password", "login_activity", "account_status", "blocked", "muted", "restricted", "activity_log",
     "notifications", "messaging", "tag_mention", "comment_controls", "story_settings", "reels_settings",
     "content_prefs", "language", "accessibility", "data_usage", "security_settings", "privacy_settings",
-    "audience_visibility", "e2e", "help_center", "guidelines", "terms", "privacy_policy", "about", "report_problem",
+    "audience_visibility", "follow_requests", "e2e", "help_center", "guidelines", "terms", "privacy_policy", "about", "report_problem",
     "theme", "switch_account", "linked_accounts", "connected_apps", "ad_prefs", "personalization", "location",
     "payment_methods", "subscription", "verification", "promotions", "creator_tools", "download_data", "data_privacy",
   ];
@@ -7334,6 +7319,7 @@ function SettingsScreen({
   };
 
   if (subScreen === "password") return <PasswordScreen onBack={() => setSubScreen(null)} t={t} />;
+  if (subScreen === "follow_requests") return <FollowRequestsScreen onBack={() => setSubScreen(null)} t={t} />;
   if (subScreen === "verification") return <VerificationScreen onBack={() => setSubScreen(null)} t={t} />;
   if (subScreen === "promotions") return <PromotionScreen posts={posts} profile={profile} onBack={() => setSubScreen(null)} t={t} />;
   if (subScreen === "report_problem") return <ReportProblemScreen onBack={() => setSubScreen(null)} t={t} />;
@@ -7735,7 +7721,7 @@ function SettingsScreen({
             <span style={{ fontFamily: "'Inter', sans-serif", fontSize: 13, fontWeight: 600, color: "#FF9A2E" }}>Deactivate account</span>
           </button>
           <button
-            onClick={() => setConfirmAction("delete")}
+            onClick={() => { setDeleteConfirmation(""); setDeleteError(""); setConfirmAction("delete"); }}
             style={{ width: "100%", display: "flex", alignItems: "center", gap: 11, padding: "12px", background: "none", border: "none", cursor: "pointer", textAlign: "left" }}
           >
             <Trash2 size={16} color="#FF4D4D" />
@@ -7772,13 +7758,33 @@ function SettingsScreen({
       {confirmAction === "delete" && (
         <ConfirmModal
           title="Delete your account?"
-          body="This permanently removes your profile, posts, messages and data. This is a prototype — no real account is affected."
-          confirmLabel="Delete permanently"
+          body="Your profile and content will be removed, and your login credentials revoked. Completed payment, payout, and safety records may be retained. Cancel active subscriptions and resolve pending transactions first."
+          confirmLabel={deletingAccount ? "Deleting account..." : "Delete permanently"}
           danger
-          onConfirm={() => { setConfirmAction(null); onDelete(); showToast("Demo only — no real account was deleted"); }}
+          confirmDisabled={deletingAccount || deleteConfirmation !== profile.username}
+          onConfirm={() => {
+            setDeletingAccount(true);
+            setDeleteError("");
+            onDelete(deleteConfirmation).catch((error) => {
+              setDeletingAccount(false);
+              setDeleteError(error.message);
+            });
+          }}
           onCancel={() => setConfirmAction(null)}
           t={t}
-        />
+        >
+          <label style={{ display: "block", marginBottom: 14, fontFamily: "'Inter', sans-serif", fontSize: 12, color: t.textDim }}>
+            Type <strong style={{ color: t.text }}>{profile.username}</strong> to confirm.
+            <input
+              autoComplete="off"
+              value={deleteConfirmation}
+              onChange={(event) => setDeleteConfirmation(event.target.value)}
+              aria-label="Type your username to confirm account deletion"
+              style={{ display: "block", width: "100%", boxSizing: "border-box", marginTop: 7, padding: "11px 12px", borderRadius: 9, border: `1px solid ${t.surfaceBorder}`, background: t.surface, color: t.text, font: "inherit" }}
+            />
+          </label>
+          {deleteError && <div role="alert" style={{ color: "#FF4D4D", fontSize: 12, lineHeight: 1.45, marginBottom: 12 }}>{deleteError}</div>}
+        </ConfirmModal>
       )}
 
       {toast && (
@@ -9696,12 +9702,16 @@ function ProfileScreen({ profile, posts, onNewPost, onEditPost, onDeletePost, on
 --------------------------------------------------------- */
 function OtherProfileScreen({ user, onBack, onMessage, onToggleFollow, onLoadConnections, onOpenProfile, onPreviewImage, t }) {
   const [following, setFollowing] = useState(user.isFollowing || false);
+  const [requested, setRequested] = useState(user.followRequestPending || false);
   const [tab, setTab] = useState("posts");
   const [toast, setToast] = useState("");
   const [connectionsSheet, setConnectionsSheet] = useState(null);
   const [selectedPost, setSelectedPost] = useState(null);
   const userPosts = user.posts || [];
-  useEffect(() => setFollowing(user.isFollowing || false), [user.id, user.isFollowing]);
+  useEffect(() => {
+    setFollowing(user.isFollowing || false);
+    setRequested(user.followRequestPending || false);
+  }, [user.id, user.isFollowing, user.followRequestPending]);
 
   const showToast = (msg) => {
     setToast(msg);
@@ -9752,8 +9762,9 @@ function OtherProfileScreen({ user, onBack, onMessage, onToggleFollow, onLoadCon
               <button
                 onClick={async () => {
                   try {
-                    const updated = await onToggleFollow(user);
-                    setFollowing(updated);
+                    const updated = await onToggleFollow({ ...user, isFollowing: following, followRequestPending: requested });
+                    setFollowing(updated.following);
+                    setRequested(updated.requested);
                   } catch (error) {
                     showToast(error.message);
                   }
@@ -9765,12 +9776,12 @@ function OtherProfileScreen({ user, onBack, onMessage, onToggleFollow, onLoadCon
                   fontFamily: "'Inter', sans-serif",
                   fontWeight: 700,
                   fontSize: 12.5,
-                  color: following ? t.text : "#fff",
-                  background: following ? t.surface : `linear-gradient(135deg, ${t.accent}, #FF3D6A)`,
-                  border: following ? `1px solid ${t.surfaceBorder}` : "none",
+                  color: following || requested ? t.text : "#fff",
+                  background: following || requested ? t.surface : `linear-gradient(135deg, ${t.accent}, #FF3D6A)`,
+                  border: following || requested ? `1px solid ${t.surfaceBorder}` : "none",
                 }}
               >
-                {following ? "Following" : "Follow"}
+                {following ? "Following" : requested ? "Requested" : "Follow"}
               </button>
             </div>
           </div>
@@ -9781,6 +9792,7 @@ function OtherProfileScreen({ user, onBack, onMessage, onToggleFollow, onLoadCon
           </div>
           <div style={{ fontFamily: "'Inter', sans-serif", fontSize: 12.5, color: t.textDim, marginTop: 1 }}>@{user.username}</div>
           {user.bio && <div style={{ fontFamily: "'Inter', sans-serif", fontSize: 13, color: t.text, marginTop: 8, lineHeight: 1.5 }}>{user.bio}</div>}
+          {user.isPrivate && !following && <div style={{ marginTop: 10, color: t.textDim, font: "12px/1.5 Inter, sans-serif" }}>This account is private. Its posts are visible after the owner approves your follow request.</div>}
 
           <div style={{ display: "flex", gap: 22, marginTop: 14 }}>
             {[
@@ -9925,6 +9937,7 @@ function LiveKitViewerScreen({ story, onClose, t }) {
   const [sending, setSending] = useState(false);
   const [wallet, setWallet] = useState(null);
   const [following, setFollowing] = useState(false);
+  const [followRequested, setFollowRequested] = useState(false);
   const videoRef = useRef(null);
   const lastEventAt = useRef(0);
   const seenEvents = useRef(new Set());
@@ -10072,9 +10085,11 @@ function LiveKitViewerScreen({ story, onClose, t }) {
 
   const toggleFollow = async () => {
     try {
-      const next = !following;
-      await apiRequest(`/api/users/${story.creator.id}/follow`, { method: next ? "POST" : "DELETE" });
-      setFollowing(next);
+      const result = await apiRequest(`/api/users/${story.creator.id}/follow`, {
+        method: following || followRequested ? "DELETE" : "POST",
+      });
+      setFollowing(result.following);
+      setFollowRequested(result.requested);
     } catch (followError) {
       setError(followError.message);
     }
@@ -10120,7 +10135,7 @@ function LiveKitViewerScreen({ story, onClose, t }) {
           <div style={{ fontWeight: 700, fontSize: 13.5 }}>@{story.creator.username} · LIVE</div>
           <div style={{ fontSize: 11, opacity: 0.8 }}>{story.title} · {formatViewers(viewers)} watching</div>
         </div>
-        <button onClick={toggleFollow} style={{ border: "1px solid #ffffff66", borderRadius: 14, padding: "5px 8px", background: "transparent", color: "#fff", font: "600 10px Inter, sans-serif" }}>{following ? "Following" : "Follow"}</button>
+        <button onClick={toggleFollow} style={{ border: "1px solid #ffffff66", borderRadius: 14, padding: "5px 8px", background: "transparent", color: "#fff", font: "600 10px Inter, sans-serif" }}>{following ? "Following" : followRequested ? "Requested" : "Follow"}</button>
         <button onClick={shareLive} aria-label="Share LIVE" style={{ background: "none", border: 0, padding: 6, cursor: "pointer" }}><Share2 size={16} color="#fff" /></button>
         <button onClick={() => reportOrBlock("report")} aria-label="Report LIVE" style={{ background: "none", border: 0, padding: 6, cursor: "pointer" }}><Flag size={16} color="#fff" /></button>
         <button onClick={() => reportOrBlock("block")} aria-label="Block creator" style={{ background: "none", border: 0, padding: 6, cursor: "pointer" }}><Ban size={16} color="#fff" /></button>
@@ -10687,10 +10702,19 @@ function PhoneFrame({ children, t, reduceMotion, largerText, compact, viewportH 
    MAIN APP
 --------------------------------------------------------- */
 export default function ConverseApp() {
-  const [themeMode, setThemeMode] = useState("dark"); // 'light' | 'dark' | 'device'
+  const [themeMode, setThemeMode] = useState(() => {
+    const savedTheme = typeof window === "undefined"
+      ? null
+      : window.localStorage.getItem("converse-theme-mode");
+    return ["light", "dark", "device"].includes(savedTheme) ? savedTheme : "dark";
+  }); // 'light' | 'dark' | 'device'
   const [systemTheme, setSystemTheme] = useState(() =>
     typeof window !== "undefined" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"
   );
+
+  useEffect(() => {
+    window.localStorage.setItem("converse-theme-mode", themeMode);
+  }, [themeMode]);
 
   useEffect(() => {
     if (typeof window === "undefined" || !window.matchMedia) return;
@@ -10724,8 +10748,7 @@ export default function ConverseApp() {
   const [aiMood, setAiMood] = useState(MARTIN_INITIAL_MOOD); // { anger, warmth, abuse }
   const aiLastProvokedRef = useRef(0);
   const aiLastTickRef = useRef(Date.now());
-  // Martin settles down on its own, like a person: anger fades about a level every 90s of calm,
-  // hurt (abuse) fades slower, and warmth fades slowest.
+  // Let the reply-style state gradually return to neutral after the conversation changes tone.
   useEffect(() => {
     const id = setInterval(() => {
       const now = Date.now();
@@ -11073,14 +11096,13 @@ export default function ConverseApp() {
     setAiMessages(nextMessages);
     setAiLoading(true);
 
-    // Martin reads the tone of the message and feels it, like a person would.
+    // Keep reply style responsive to the conversation without treating rudeness as permission to retaliate.
     const tone = detectTone(value);
     const feeling = nextMartinMood(aiMood, tone);
     const startMood = martinMoodId(feeling);
     setAiMood(feeling);
     if (["rude", "mild", "racist"].includes(tone)) aiLastProvokedRef.current = Date.now();
 
-    const startedAt = Date.now();
     try {
       await apiRequest(`/api/ai/conversations/${conversationId}/messages`, {
         method: "POST",
@@ -11110,12 +11132,6 @@ export default function ConverseApp() {
       setAiMood(settled);
       if (martinMoodId(settled) !== "happy" && martinMoodId(settled) !== "kind" && martinMoodId(settled) !== "love") aiLastProvokedRef.current = Date.now();
       const finalId = martinMoodId(settled);
-      // A human takes a moment to read and type. Angry people answer fast and short, sulkers make you wait,
-      // and a broken one takes a long pause.
-      const sulk = finalId === "broken" ? 1200 : finalId === "upset" ? 700 + Math.random() * 700 : 0;
-      const humanDelay = Math.min(2200, 450 + reply.length * 4) + sulk;
-      const wait = Math.max(0, humanDelay - (Date.now() - startedAt));
-      if (wait) await new Promise((r) => setTimeout(r, wait));
       const { message, title } = await apiRequest(`/api/ai/conversations/${conversationId}/messages`, {
         method: "POST",
         body: JSON.stringify({ role: "assistant", content: reply }),
@@ -11432,21 +11448,23 @@ export default function ConverseApp() {
 
   const handleToggleFollow = async (user) => {
     try {
-      const isFollowing = user.isFollowing;
-      const following = !isFollowing;
-      await apiRequest(`/api/users/${user.id}/follow`, { method: following ? "POST" : "DELETE" });
+      const wasFollowing = Boolean(user.isFollowing);
+      const wasRequested = Boolean(user.followRequestPending);
+      const result = await apiRequest(`/api/users/${user.id}/follow`, {
+        method: wasFollowing || wasRequested ? "DELETE" : "POST",
+      });
       const refreshed = await apiRequest(`/api/users/${encodeURIComponent(user.username)}`);
       const refreshedPerson = personFromApi(refreshed.user);
       setViewingProfile((current) => current?.id === user.id
         ? { ...current, ...refreshedPerson, posts: refreshed.posts.map(postFromApi) }
         : current);
-      const followerDelta = following ? 1 : -1;
+      const followerDelta = result.following === wasFollowing ? 0 : result.following ? 1 : -1;
       setProfile((current) => ({
         ...current,
         following: Math.max(0, current.following + followerDelta),
       }));
       setBackendError("");
-      return following;
+      return result;
     } catch (error) {
       setBackendError(error.message);
       throw error;
@@ -11617,12 +11635,14 @@ export default function ConverseApp() {
 
   const toggleConnection = (key) => setConnections((prev) => ({ ...prev, [key]: !prev[key] }));
 
-  const handleLogout = async () => {
-    try {
-      const response = await fetch("/api/auth/logout", { method: "POST", credentials: "include" });
-      if (!response.ok) throw new Error(`Logout failed (${response.status}).`);
-    } catch (error) {
-      console.error("Could not revoke the Converse session:", error);
+  const handleLogout = async (revokeSession = true) => {
+    if (revokeSession) {
+      try {
+        const response = await fetch("/api/auth/logout", { method: "POST", credentials: "include" });
+        if (!response.ok) throw new Error(`Logout failed (${response.status}).`);
+      } catch (error) {
+        console.error("Could not revoke the Converse session:", error);
+      }
     }
     setSettingsOpen(false);
     setActive("home");
@@ -11634,6 +11654,14 @@ export default function ConverseApp() {
     setImagePreview(null);
     setAuthSession(null);
     setPhase("login");
+  };
+
+  const handleDeleteAccount = async (confirmation) => {
+    await apiRequest("/api/users/me", {
+      method: "DELETE",
+      body: JSON.stringify({ confirmation }),
+    });
+    await handleLogout(false);
   };
 
   const openProfile = async (personLike) => {
@@ -11651,6 +11679,11 @@ export default function ConverseApp() {
     }
   };
 
+  const openGroupFromSearch = (group) => {
+    setActive("chats");
+    setOpenChatId(group.id);
+  };
+
   const messageFromProfile = async () => {
     if (!viewingProfile) return;
     const p = viewingProfile;
@@ -11662,7 +11695,7 @@ export default function ConverseApp() {
 
   const screenContent = {
     home: <HomeScreen t={t} posts={feedPosts} onOpenProfile={openProfile} myUsername={profile.username} myAvatarGrad={profile.avatarGrad} myAvatarImage={profile.avatarImage} onEditPost={(id) => setComposerTarget(id)} onDeletePost={handleDeletePost} onToggleLike={handleToggleLike} onToggleSave={(id, enabled) => handlePostInteraction(id, "bookmarks", enabled)} onToggleRepost={(id, enabled) => handlePostInteraction(id, "reposts", enabled)} onLoadComments={handleLoadComments} onAddComment={handleAddComment} onDeleteComment={handleDeleteComment} onOpenVideoFeed={handleOpenVideoFeed} onUseSound={handleUseSound} />,
-    search: <SearchScreen posts={posts} t={t} onOpenProfile={openProfile} onToggleFollow={handleToggleFollow} />,
+    search: <SearchScreen t={t} onOpenProfile={openProfile} onOpenGroup={openGroupFromSearch} onToggleFollow={handleToggleFollow} />,
     ai: <MartinAIScreen messages={aiMessages} loading={aiLoading} onSend={sendToAI} conversations={aiConversations} activeConversationId={activeAiConversationId} onSelectConversation={selectAIConversation} onNewConversation={createAIConversation} onRenameConversation={renameAIConversation} onDeleteConversation={deleteAIConversation} onPreviewImage={(image, title) => setImagePreview({ image, title })} appearance={appSettings} moodId={martinMoodId(aiMood)} t={t} />,
     chats: <ChatListScreen chats={chats} onOpen={setOpenChatId} onCreate={handleCreateChat} onCreateGroup={handleCreateGroup} stories={myStories} storyActions={{ onGoLive: () => setGoingLive(true), onOpenLive: setLiveViewing, onOpenStory: handleOpenStory, onAddStory: handleAddStory, onViewMyStory: handleViewMyStory }} t={t} />,
     notifs: <AlertsScreen notifs={notifs} setNotifs={setNotifs} onOpenProfile={openProfile} t={t} />,
@@ -11702,7 +11735,7 @@ export default function ConverseApp() {
       `}</style>
 
       <PhoneFrame t={t} reduceMotion={reduceMotion} largerText={largerText} compact={compact} viewportH={vp.h}>
-        {phase === "splash" && <Splash onDone={() => setPhase("login")} />}
+        {phase === "splash" && <Splash theme={theme} onDone={() => setPhase("login")} />}
 
         {phase === "login" && (
           <LoginScreen
@@ -11838,7 +11871,7 @@ export default function ConverseApp() {
                 onBack={() => setSettingsOpen(false)}
                 onLogout={handleLogout}
                 onDeactivate={() => {}}
-                onDelete={() => {}}
+                onDelete={handleDeleteAccount}
                 chats={chats}
                 onUpdateChat={handleUpdateChat}
                 appSettings={appSettings}

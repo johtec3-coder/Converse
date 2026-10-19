@@ -1,6 +1,6 @@
 import "dotenv/config";
 import Database from "better-sqlite3";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -8,12 +8,22 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { openDatabase } from "../backend/database.js";
+import { createSupabaseMediaStorage } from "../backend/mediaStorage.js";
 import { assertSupabaseTarget } from "../backend/supabaseTarget.js";
 
 const { Pool } = pg;
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const migrationPath = resolve(projectRoot, "supabase/migrations/202610180001_initial_schema.sql");
 const seedTables = new Set(["creator_settings", "gift_catalog", "promotion_settings"]);
+const mediaColumns = {
+  users: [{ column: "avatar_url", owner: "id" }, { column: "cover_url", owner: "id" }],
+  posts: [{ column: "media_json", owner: "user_id", json: true }, { column: "sound_json", owner: "user_id", json: true }],
+  comments: [{ column: "payload_json", owner: "user_id", json: true }],
+  messages: [{ column: "payload_json", owner: "sender_id", json: true }],
+  chat_group_messages: [{ column: "payload_json", owner: "sender_id", json: true }],
+  ai_messages: [{ column: "attachments_json", owner: "conversation_id", conversationOwner: true, json: true }],
+  live_broadcasts: [{ column: "cover_url", owner: "user_id" }],
+};
 
 export function migrationTableOrder(schemaSql) {
   return [...schemaSql.matchAll(/CREATE TABLE\s+"?([a-z_][a-z0-9_]*)"?\s*\(/gi)]
@@ -60,15 +70,38 @@ async function targetTableCounts(client, tableOrder) {
   return counts;
 }
 
+export async function externalizeMediaRow(table, row, source, mediaStorage) {
+  const fields = mediaColumns[table];
+  if (!fields) return row;
+  for (const field of fields) {
+    const raw = row[field.column];
+    if (!raw) continue;
+    const ownerId = field.conversationOwner
+      ? source.prepare("SELECT user_id FROM ai_conversations WHERE id = ?").get(row[field.owner])?.user_id
+      : row[field.owner];
+    if (typeof ownerId !== "string") throw new Error(`Could not determine the media owner for ${table}.${field.column}.`);
+    const value = field.json ? JSON.parse(raw) : raw;
+    const keyPrefix = createHash("sha256").update(`${table}:${row.id}:${field.column}`).digest("hex");
+    const stored = await mediaStorage.persist(value, ownerId, { keyPrefix });
+    row[field.column] = field.json ? JSON.stringify(stored) : stored;
+  }
+  return row;
+}
+
 export async function migrateSqliteData({
   sourcePath = process.env.DATABASE_PATH || "backend/data/converse.sqlite",
   pool,
   confirmTarget = false,
   schemaSql,
+  externalizeMedia = false,
+  mediaStorage,
   logger = console,
 } = {}) {
   if (!confirmTarget) {
     throw new Error("Refusing to copy account data without explicit target confirmation.");
+  }
+  if (externalizeMedia && !mediaStorage) {
+    throw new Error("A configured Supabase Storage adapter is required to externalize media.");
   }
   if (!pool) throw new Error("A PostgreSQL connection pool is required.");
   if (sourcePath === ":memory:" || !existsSync(resolve(sourcePath))) {
@@ -76,7 +109,7 @@ export async function migrateSqliteData({
   }
 
   const tables = migrationTableOrder(schemaSql ?? await readSchema());
-  if (tables.length !== 53) throw new Error(`Expected 53 application tables in the schema; found ${tables.length}.`);
+  if (tables.length !== 54) throw new Error(`Expected 54 application tables in the schema; found ${tables.length}.`);
 
   const { directory, snapshotPath } = await sqliteSnapshot(sourcePath);
   let source;
@@ -109,7 +142,10 @@ export async function migrateSqliteData({
       expectedCounts.set(table, rows.length);
       totalRows += rows.length;
       const statement = insertStatement(table, columns);
-      for (const row of rows) {
+      for (const sourceRow of rows) {
+        const row = externalizeMedia
+          ? await externalizeMediaRow(table, { ...sourceRow }, source, mediaStorage)
+          : sourceRow;
         await client.query(statement, columns.map((column) => row[column]));
       }
       logger.log(`Copied ${rows.length} rows from ${table}.`);
@@ -149,6 +185,8 @@ async function main() {
     throw new Error("Set SUPABASE_PROJECT_REF to the intended project before copying account data.");
   }
   assertSupabaseTarget(process.env.DATABASE_URL, process.env.SUPABASE_PROJECT_REF.trim());
+  const externalize = process.argv.includes("--externalize-media");
+  const mediaStorage = externalize ? createSupabaseMediaStorage() : null;
 
   const pool = new Pool({
     connectionString: process.env.DATABASE_URL,
@@ -162,9 +200,11 @@ async function main() {
     const result = await migrateSqliteData({
       pool,
       confirmTarget: true,
+      externalizeMedia: externalize,
+      mediaStorage,
       logger: console,
     });
-    console.log(`Migration finished: ${result.totalRows} rows copied across ${result.tableCount} tables.`);
+    console.log(`Migration finished: ${result.totalRows} rows copied across ${result.tableCount} tables${externalize ? " with media externalized to Supabase Storage" : ""}.`);
   } finally {
     await pool.end();
   }
