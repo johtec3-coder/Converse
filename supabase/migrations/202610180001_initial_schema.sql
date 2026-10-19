@@ -588,6 +588,17 @@ CREATE INDEX video_view_sessions_viewer ON video_view_sessions(viewer_id, starte
 
 CREATE INDEX withdrawals_status ON withdrawals(status, created_at);
 
+INSERT INTO creator_settings (id, updated_at)
+VALUES (1, floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint);
+
+INSERT INTO gift_catalog (id, name, emoji, coin_value, animation) VALUES
+      ('heart', 'Heart', chr(128150), 10, 'float'),
+      ('rose', 'Rose', chr(127801), 50, 'rise'),
+      ('star', 'Star', chr(11088), 100, 'sparkle'),
+      ('crown', 'Crown', chr(128081), 500, 'burst');
+
+INSERT INTO promotion_settings (id) VALUES (1);
+
 -- API roles receive no table access until explicit policies are added.
 ALTER TABLE public.creator_settings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.gift_catalog ENABLE ROW LEVEL SECURITY;
