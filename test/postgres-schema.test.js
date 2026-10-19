@@ -34,6 +34,9 @@ test("Supabase schema migration is PostgreSQL SQL and contains no account data",
   assert.match(sql, /username CITEXT NOT NULL UNIQUE/);
   assert.doesNotMatch(sql, /\b(?:AUTOINCREMENT|PRAGMA|sqlite_master|INSERT OR IGNORE)\b/i);
   assert.doesNotMatch(sql, /\bINSERT\s+INTO\s+users\b/i);
+  assert.match(sql, /INSERT INTO creator_settings \(id, updated_at\)/i);
+  assert.match(sql, /INSERT INTO gift_catalog \(id, name, emoji, coin_value, animation\)/i);
+  assert.match(sql, /INSERT INTO promotion_settings \(id\) VALUES \(1\)/i);
 });
 
 test("Supabase schema migration enables row-level security on every app table", async () => {
