@@ -54,6 +54,10 @@ test("PostgreSQL compatibility translation handles SQLite conflict and JSON synt
     "INSERT INTO likes (user_id, post_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
   );
   assert.equal(
+    translateSqliteSql("INSERT OR IGNORE INTO message_hidden (message_id, user_id) SELECT id, ? FROM messages WHERE conversation_id = ?"),
+    "INSERT INTO message_hidden (message_id, user_id) SELECT id, ? FROM messages WHERE conversation_id = ? ON CONFLICT DO NOTHING",
+  );
+  assert.equal(
     translateSqliteSql("SELECT id FROM users WHERE username = $1 COLLATE NOCASE"),
     "SELECT id FROM users WHERE LOWER(username) = LOWER($1)",
   );
@@ -275,7 +279,7 @@ test("SQLite data migration snapshots, copies, and verifies rows transactionally
       logger: { log() {} },
     });
 
-    assert.deepEqual(result, { tableCount: 54, totalRows: 6 });
+    assert.deepEqual(result, { tableCount: 57, totalRows: 6 });
     assert.equal(transactionStarted, true);
     assert.equal(transactionCommitted, true);
     assert.equal(released, true);

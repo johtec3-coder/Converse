@@ -9,6 +9,7 @@
     "dev:server": "node --watch server.js",
     "start": "node server.js",
     "build": "vite build",
+    "preflight": "node scripts/launch-preflight.js",
     "lint": "oxlint",
     "preview": "vite preview",
     "test": "node --test"

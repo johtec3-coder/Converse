@@ -56,6 +56,10 @@ test("production startup requires Supabase Storage configuration", () => {
     process.env.UPSTASH_REDIS_REST_TOKEN = "test-token";
     for (const name of names.slice(6)) delete process.env[name];
     assert.throws(() => createApp(), /Configure Supabase Storage for production uploads/);
+    process.env.SUPABASE_URL = `https://${projectRef}.supabase.co`;
+    assert.throws(() => createApp(), /Configure Supabase Storage for production uploads/);
+    process.env.SUPABASE_SERVICE_ROLE_KEY = "test-service-key";
+    assert.throws(() => createApp(), /Configure Supabase Storage for production uploads/);
   } finally {
     for (const name of names) {
       if (previous[name] === undefined) delete process.env[name];
@@ -561,12 +565,16 @@ test("persists private AI conversation history and account preferences", async (
   const ownerCookie = owner.cookie;
   const otherCookie = other.cookie;
 
+  await request(`/api/users/${owner.data.user.username}`, { cookie: otherCookie });
+  assert.deepEqual((await request("/api/users/me/profile-views", { cookie: ownerCookie })).data.views, []);
+
   const savedPreferences = await request("/api/users/me/preferences", {
     method: "PUT",
     cookie: ownerCookie,
     body: {
       preferences: {
         private_account: true,
+        profile_view_notifications: true,
         notif_likes: false,
         language: "English",
         chatTheme: "galaxy",
@@ -579,6 +587,7 @@ test("persists private AI conversation history and account preferences", async (
   assert.equal(savedPreferences.status, 200);
   assert.deepEqual((await request("/api/users/me/preferences", { cookie: ownerCookie })).data.preferences, {
     private_account: true,
+    profile_view_notifications: true,
     notif_likes: false,
     language: "English",
     chatTheme: "galaxy",
@@ -590,6 +599,15 @@ test("persists private AI conversation history and account preferences", async (
   assert.equal(privateProfile.status, 200);
   assert.equal(privateProfile.data.user.isPrivate, true);
   assert.deepEqual(privateProfile.data.posts, []);
+  const profileViews = await request("/api/users/me/profile-views", { cookie: ownerCookie });
+  assert.equal(profileViews.data.views.length, 1);
+  assert.equal(profileViews.data.views[0].username, other.data.user.username);
+  assert.equal(profileViews.data.views[0].readAt, null);
+  const markedViewsRead = await request("/api/users/me/profile-views/read", { method: "POST", cookie: ownerCookie });
+  assert.equal(markedViewsRead.data.updated, 1);
+  await request(`/api/users/${owner.data.user.username}`, { cookie: otherCookie });
+  const repeatedView = await request("/api/users/me/profile-views", { cookie: ownerCookie });
+  assert.notEqual(repeatedView.data.views[0].readAt, null);
   const privatePost = await request("/api/posts", {
     method: "POST",
     cookie: ownerCookie,
@@ -709,6 +727,33 @@ test("persists private group membership and group messages", async () => {
   assert.equal(message.status, 201);
   assert.equal(message.data.message.sender.name, "Group Member");
   assert.equal((await request(`/api/groups/${groupId}/messages`, { cookie: first.cookie })).data.messages[0].text, "I'll bring snacks");
+  assert.equal((await request(`/api/groups/${groupId}/messages/${message.data.message.id}?scope=me`, {
+    method: "DELETE",
+    cookie: first.cookie,
+  })).status, 204);
+  assert.equal((await request(`/api/groups/${groupId}/messages`, { cookie: first.cookie })).data.messages.length, 0);
+  assert.equal((await request("/api/groups", { cookie: first.cookie })).data.groups[0].lastMessage, null);
+  assert.equal((await request(`/api/groups/${groupId}/messages`, { cookie: second.cookie })).data.messages.length, 1);
+  const anotherMessage = await request(`/api/groups/${groupId}/messages`, {
+    method: "POST",
+    cookie: second.cookie,
+    body: { text: "I'll bring drinks", kind: "text" },
+  });
+  assert.equal((await request(`/api/groups/${groupId}/messages/${anotherMessage.data.message.id}`, {
+    method: "DELETE",
+    cookie: first.cookie,
+  })).status, 403);
+  assert.equal((await request(`/api/groups/${groupId}/messages`, {
+    method: "DELETE",
+    cookie: first.cookie,
+  })).status, 204);
+  assert.equal((await request(`/api/groups/${groupId}/messages`, { cookie: first.cookie })).data.messages.length, 0);
+  assert.equal((await request("/api/groups", { cookie: first.cookie })).data.groups[0].lastMessage, null);
+  assert.equal((await request(`/api/groups/${groupId}/messages`, { cookie: second.cookie })).data.messages.length, 2);
+  assert.equal((await request(`/api/groups/${groupId}/messages/${anotherMessage.data.message.id}`, {
+    method: "DELETE",
+    cookie: second.cookie,
+  })).status, 204);
   assert.equal((await request(`/api/groups/${groupId}/members`, {
     method: "POST",
     cookie: second.cookie,
@@ -721,6 +766,102 @@ test("persists private group membership and group messages", async () => {
   assert.equal((await request(`/api/groups/${groupId}/messages`, { cookie: second.cookie })).status, 404);
   assert.equal((await request(`/api/groups/${groupId}`, { method: "DELETE", cookie: second.cookie })).status, 404);
   assert.equal((await request(`/api/groups/${groupId}`, { method: "DELETE", cookie: first.cookie })).status, 204);
+});
+
+test("hides and clears direct messages only for the requesting account", async () => {
+  const first = createTestAccount("direct-hide-first", "First");
+  const second = createTestAccount("direct-hide-second", "Second");
+  const created = await request("/api/conversations", {
+    method: "POST",
+    cookie: first.cookie,
+    body: { userId: second.data.user.id },
+  });
+  const conversationId = created.data.conversation.id;
+  const firstMessage = await request(`/api/conversations/${conversationId}/messages`, {
+    method: "POST",
+    cookie: first.cookie,
+    body: { text: "Keep this on the other account", kind: "text" },
+  });
+  assert.equal((await request(`/api/conversations/${conversationId}/messages/${firstMessage.data.message.id}?scope=me`, {
+    method: "DELETE",
+    cookie: first.cookie,
+  })).status, 204);
+  assert.equal((await request(`/api/conversations/${conversationId}/messages`, { cookie: first.cookie })).data.messages.length, 0);
+  assert.equal((await request("/api/conversations", { cookie: first.cookie })).data.conversations[0].lastMessage, null);
+  assert.equal((await request(`/api/conversations/${conversationId}/messages`, { cookie: second.cookie })).data.messages.length, 1);
+  const secondMessage = await request(`/api/conversations/${conversationId}/messages`, {
+    method: "POST",
+    cookie: second.cookie,
+    body: { text: "A second message", kind: "text" },
+  });
+  assert.equal((await request(`/api/conversations/${conversationId}/messages`, {
+    method: "DELETE",
+    cookie: first.cookie,
+  })).status, 204);
+  assert.equal((await request(`/api/conversations/${conversationId}/messages`, { cookie: first.cookie })).data.messages.length, 0);
+  assert.equal((await request(`/api/conversations/${conversationId}/messages`, { cookie: second.cookie })).data.messages.length, 2);
+  assert.equal((await request(`/api/conversations/${conversationId}/messages/${secondMessage.data.message.id}?scope=everyone`, {
+    method: "DELETE",
+    cookie: first.cookie,
+  })).status, 403);
+});
+
+test("clears AI messages privately and stores saved media per account", async () => {
+  const owner = createTestAccount("ai-media-owner", "AI Media Owner");
+  const other = createTestAccount("ai-media-other", "AI Media Other");
+  const conversation = await request("/api/ai/conversations", {
+    method: "POST",
+    cookie: owner.cookie,
+    body: { title: "Media" },
+  });
+  const conversationId = conversation.data.conversation.id;
+  const userMessage = await request(`/api/ai/conversations/${conversationId}/messages`, {
+    method: "POST",
+    cookie: owner.cookie,
+    body: { role: "user", content: "A private prompt" },
+  });
+  await request(`/api/ai/conversations/${conversationId}/messages`, {
+    method: "POST",
+    cookie: owner.cookie,
+    body: { role: "assistant", content: "A private reply" },
+  });
+  assert.equal((await request(`/api/ai/conversations/${conversationId}/messages/${userMessage.data.message.id}?scope=me`, {
+    method: "DELETE",
+    cookie: owner.cookie,
+  })).status, 204);
+  assert.deepEqual((await request(`/api/ai/conversations/${conversationId}/messages`, { cookie: owner.cookie })).data.messages.map((message) => message.content), ["A private reply"]);
+  assert.equal((await request(`/api/ai/conversations/${conversationId}/messages`, {
+    method: "DELETE",
+    cookie: owner.cookie,
+  })).status, 204);
+  assert.deepEqual((await request(`/api/ai/conversations/${conversationId}/messages`, { cookie: owner.cookie })).data.messages, []);
+  assert.equal((await request("/api/ai/conversations", { cookie: owner.cookie })).data.conversations[0].lastMessage, null);
+  assert.equal((await request(`/api/ai/conversations/${conversationId}/messages`, { cookie: other.cookie })).status, 404);
+
+  const dataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/1ioAAAAASUVORK5CYII=";
+  const saved = await request("/api/saved-media", {
+    method: "POST",
+    cookie: owner.cookie,
+    body: { kind: "image", dataUrl, label: "Private keepsake" },
+  });
+  assert.equal(saved.status, 201);
+  assert.equal(saved.data.item.label, "Private keepsake");
+  assert.equal(saved.data.item.media.dataUrl, dataUrl);
+  assert.equal((await request("/api/saved-media", { cookie: owner.cookie })).data.items.length, 1);
+  assert.deepEqual((await request("/api/saved-media", { cookie: other.cookie })).data.items, []);
+  assert.equal((await request(`/api/saved-media/${saved.data.item.id}`, {
+    method: "DELETE",
+    cookie: other.cookie,
+  })).status, 404);
+  assert.equal((await request("/api/saved-media", {
+    method: "POST",
+    cookie: owner.cookie,
+    body: { kind: "image", dataUrl: "https://example.com/not-an-upload" },
+  })).status, 400);
+  assert.equal((await request(`/api/saved-media/${saved.data.item.id}`, {
+    method: "DELETE",
+    cookie: owner.cookie,
+  })).status, 204);
 });
 
 test("stores reusable post sounds only when the uploader confirms usage rights", async () => {
@@ -1438,6 +1579,7 @@ test("authenticates users and persists social and direct-message actions", async
 
   const previousApiKey = process.env.GROQ_API_KEY;
   const previousModel = process.env.GROQ_MODEL;
+  const previousVisionModel = process.env.CLOUDFLARE_VISION_MODEL;
   const previousOpenAiKey = process.env.OPENAI_API_KEY;
   const previousCloudflareAccountId = process.env.CLOUDFLARE_ACCOUNT_ID;
   const previousCloudflareApiToken = process.env.CLOUDFLARE_API_TOKEN;
@@ -1456,14 +1598,23 @@ test("authenticates users and persists social and direct-message actions", async
 
     process.env.GROQ_API_KEY = "test-groq-key";
     process.env.GROQ_MODEL = "openai/gpt-oss-120b";
-    delete process.env.CLOUDFLARE_ACCOUNT_ID;
-    delete process.env.CLOUDFLARE_API_TOKEN;
+    process.env.CLOUDFLARE_ACCOUNT_ID = "test-cloudflare-account";
+    process.env.CLOUDFLARE_API_TOKEN = "test-cloudflare-token";
+    process.env.CLOUDFLARE_VISION_MODEL = "@cf/llava-hf/llava-1.5-7b-hf";
     let providerRequest;
+    let visionRequest;
     globalThis.fetch = async (input, options) => {
       if (String(input) === "https://api.groq.com/openai/v1/chat/completions") {
         providerRequest = { headers: options.headers, body: JSON.parse(options.body) };
         return new Response(JSON.stringify({
           choices: [{ message: { content: "[[MOOD:happy]] Hello from Martin." } }],
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (String(input) === "https://api.cloudflare.com/client/v4/accounts/test-cloudflare-account/ai/run/@cf/llava-hf/llava-1.5-7b-hf") {
+        visionRequest = { headers: options.headers, body: JSON.parse(options.body) };
+        return new Response(JSON.stringify({
+          success: true,
+          result: { description: "I can see a small image." },
         }), { status: 200, headers: { "Content-Type": "application/json" } });
       }
       return originalFetch(input, options);
@@ -1476,6 +1627,52 @@ test("authenticates users and persists social and direct-message actions", async
     assert.equal(aiReply.status, 200);
     assert.equal(aiReply.data.content[0].text, "[[MOOD:happy]] Hello from Martin.");
     assert.equal(providerRequest.body.model, "openai/gpt-oss-120b");
+    const imageAiReply = await request("/api/chat", {
+      method: "POST",
+      cookie: alexCookie,
+      body: {
+        max_tokens: 1200,
+        messages: [{ role: "user", content: "What is in this photo?", image: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/1ioAAAAASUVORK5CYII=" }],
+      },
+    });
+    assert.equal(imageAiReply.status, 200);
+    assert.equal(imageAiReply.data.content[0].text, "[[MOOD:happy]] I can see a small image.");
+    assert.equal(visionRequest.headers.Authorization, "Bearer test-cloudflare-token");
+    assert.equal(visionRequest.body.max_tokens, 1024);
+    assert.deepEqual(visionRequest.body.image, [...Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/1ioAAAAASUVORK5CYII=", "base64")]);
+    assert.match(visionRequest.body.prompt, /What is in this photo\?/);
+    globalThis.fetch = async (input, options) => {
+      if (String(input).includes("/ai/run/")) {
+        return new Response(JSON.stringify({ success: false, errors: [{ message: "max_tokens must be <= 1024" }] }), { status: 400 });
+      }
+      return originalFetch(input, options);
+    };
+    const visionProviderError = await request("/api/chat", {
+      method: "POST",
+      cookie: alexCookie,
+      body: { messages: [{ role: "user", content: "What is in this photo?", image: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/1ioAAAAASUVORK5CYII=" }] },
+    });
+    assert.equal(visionProviderError.status, 502);
+    assert.match(visionProviderError.data.error, /max_tokens must be <= 1024/);
+    globalThis.fetch = async (input, options) => {
+      if (String(input).includes("/ai/run/")) {
+        return new Response(JSON.stringify({ success: false, errors: [{ message: "request body too large" }] }), { status: 413 });
+      }
+      return originalFetch(input, options);
+    };
+    const oversizedVisionImage = await request("/api/chat", {
+      method: "POST",
+      cookie: alexCookie,
+      body: { messages: [{ role: "user", content: "What is in this photo?", image: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/1ioAAAAASUVORK5CYII=" }] },
+    });
+    assert.equal(oversizedVisionImage.status, 502);
+    assert.match(oversizedVisionImage.data.error, /too large for Cloudflare to analyze/);
+    const invalidAiImage = await request("/api/chat", {
+      method: "POST",
+      cookie: alexCookie,
+      body: { messages: [{ role: "assistant", content: "Invalid", image: "data:text/plain;base64,Zm9v" }] },
+    });
+    assert.equal(invalidAiImage.status, 400);
     globalThis.fetch = async (input, options) => {
       if (String(input) === "https://api.groq.com/openai/v1/chat/completions") {
         return new Response(JSON.stringify({ choices: [{ message: { content: " " } }] }), { status: 200 });
@@ -1508,7 +1705,9 @@ test("authenticates users and persists social and direct-message actions", async
     process.env.REPLICATE_VIDEO_MODEL = "test/video-model";
     let returnPendingVideo = false;
     let failOpenAi = false;
+    let openAiErrorCode = null;
     let cloudflareRequest;
+    let openAiRequest;
     globalThis.fetch = async (input, options) => {
       const url = String(input);
       if (url === "https://api.cloudflare.com/client/v4/accounts/test-cloudflare-account/ai/run/@cf/black-forest-labs/flux-1-schnell") {
@@ -1528,7 +1727,11 @@ test("authenticates users and persists social and direct-message actions", async
       if (url === "https://api.openai.com/v1/images/generations") {
         if (failOpenAi) throw new TypeError("fetch failed", { cause: { code: "ECONNRESET" } });
         assert.equal(options.headers.Authorization, "Bearer " + process.env.OPENAI_API_KEY);
-        assert.equal(JSON.parse(options.body).model, "gpt-image-1");
+        openAiRequest = JSON.parse(options.body);
+        assert.equal(openAiRequest.model, "gpt-image-1");
+        if (openAiErrorCode) {
+          return new Response(JSON.stringify({ error: { code: openAiErrorCode } }), { status: 429 });
+        }
         return new Response(JSON.stringify({ data: [{ b64_json: "aGVsbG8=" }] }), { status: 200 });
       }
       if (url === "https://api.replicate.com/v1/models/test/video-model/predictions") {
@@ -1539,6 +1742,12 @@ test("authenticates users and persists social and direct-message actions", async
           output: "https://replicate.delivery/video.mp4",
         }), { status: 200 });
       }
+      if (url === "https://replicate.delivery/video.mp4") {
+        return new Response(Buffer.from([0, 0, 0, 12, 0x66, 0x74, 0x79, 0x70, 0, 0, 0, 0]), {
+          status: 200,
+          headers: { "Content-Type": "video/mp4" },
+        });
+      }
       return originalFetch(input, options);
     };
     const mediaProviders = await request("/api/media/providers", { cookie: alexCookie });
@@ -1546,7 +1755,7 @@ test("authenticates users and persists social and direct-message actions", async
     const cloudflareImageGeneration = await request("/api/media/generate", {
       method: "POST",
       cookie: alexCookie,
-      body: { kind: "image", prompt: "A sunrise over the ocean" },
+      body: { kind: "image", prompt: "A sunrise over the ocean", dataSaver: true },
     });
     assert.equal(cloudflareImageGeneration.status, 200);
     assert.equal(cloudflareImageGeneration.data.provider, "cloudflare");
@@ -1554,6 +1763,8 @@ test("authenticates users and persists social and direct-message actions", async
     assert.equal(cloudflareRequest.headers.Authorization, "Bearer " + process.env.CLOUDFLARE_API_TOKEN);
     assert.equal(cloudflareRequest.body.prompt, "A sunrise over the ocean");
     assert.equal(cloudflareRequest.body.steps, 4);
+    assert.equal(cloudflareRequest.body.width, 768);
+    assert.equal(cloudflareRequest.body.height, 768);
 
     delete process.env.CLOUDFLARE_ACCOUNT_ID;
     delete process.env.CLOUDFLARE_API_TOKEN;
@@ -1570,9 +1781,10 @@ test("authenticates users and persists social and direct-message actions", async
     const imageGeneration = await request("/api/media/generate", {
       method: "POST",
       cookie: alexCookie,
-      body: { kind: "image", prompt: "A sunrise over the ocean" },
+      body: { kind: "image", prompt: "A sunrise over the ocean", dataSaver: true },
     });
     assert.equal(imageGeneration.status, 200);
+    assert.equal(openAiRequest.quality, "low");
     assert.equal(imageGeneration.data.mediaUrl, "data:image/png;base64,aGVsbG8=");
     process.env.REPLICATE_VIDEO_MODEL = "invalid/model/format";
     const imageWithInvalidVideoModel = await request("/api/media/generate", {
@@ -1583,6 +1795,24 @@ test("authenticates users and persists social and direct-message actions", async
     assert.equal(imageWithInvalidVideoModel.status, 200);
     assert.equal(imageWithInvalidVideoModel.data.mediaUrl, "data:image/png;base64,aGVsbG8=");
     process.env.REPLICATE_VIDEO_MODEL = "test/video-model";
+    openAiErrorCode = "insufficient_quota";
+    const exhaustedImageQuota = await request("/api/media/generate", {
+      method: "POST",
+      cookie: alexCookie,
+      body: { kind: "image", prompt: "A sunrise over the ocean" },
+    });
+    assert.equal(exhaustedImageQuota.status, 503);
+    assert.match(exhaustedImageQuota.data.error, /no available API quota/);
+    assert.match(exhaustedImageQuota.data.error, /configure CLOUDFLARE_ACCOUNT_ID/);
+    openAiErrorCode = "rate_limit_exceeded";
+    const rateLimitedImage = await request("/api/media/generate", {
+      method: "POST",
+      cookie: alexCookie,
+      body: { kind: "image", prompt: "A sunrise over the ocean" },
+    });
+    assert.equal(rateLimitedImage.status, 503);
+    assert.match(rateLimitedImage.data.error, /being rate limited/);
+    openAiErrorCode = null;
     returnPendingVideo = true;
     const videoGeneration = await request("/api/media/generate", {
       method: "POST",
@@ -1601,6 +1831,62 @@ test("authenticates users and persists social and direct-message actions", async
     assert.equal(completedVideo.status, 200);
     assert.equal(completedVideo.data.status, "succeeded");
     assert.equal(completedVideo.data.mediaUrl, "https://replicate.delivery/video.mp4");
+    const generatedHistory = await request("/api/ai/conversations", {
+      method: "POST",
+      cookie: alexCookie,
+      body: { title: "Generated media" },
+    });
+    const generatedConversationId = generatedHistory.data.conversation.id;
+    const savedImage = await request(`/api/ai/conversations/${generatedConversationId}/messages`, {
+      method: "POST",
+      cookie: alexCookie,
+      body: {
+        role: "assistant",
+        content: "Generated image: A sunrise over the ocean",
+        attachments: [{
+          generated: true,
+          kind: "image",
+          prompt: "A sunrise over the ocean",
+          mediaUrl: cloudflareImageGeneration.data.mediaUrl,
+        }],
+      },
+    });
+    assert.equal(savedImage.status, 201);
+    const savedVideo = await request(`/api/ai/conversations/${generatedConversationId}/messages`, {
+      method: "POST",
+      cookie: alexCookie,
+      body: {
+        role: "assistant",
+        content: "Generated video: A sailboat in the sunset",
+        attachments: [{
+          generated: true,
+          kind: "video",
+          prompt: "A sailboat in the sunset",
+          mediaUrl: completedVideo.data.mediaUrl,
+        }],
+      },
+    });
+    assert.equal(savedVideo.status, 201);
+    assert.match(savedVideo.data.message.attachments[0].mediaUrl, /^data:video\/mp4;base64,/);
+    const savedHistory = await request(`/api/ai/conversations/${generatedConversationId}/messages`, { cookie: alexCookie });
+    assert.deepEqual(savedHistory.data.messages.map((message) => message.attachments[0]?.kind), ["image", "video"]);
+    assert.equal(savedHistory.data.messages[0].attachments[0].prompt, "A sunrise over the ocean");
+    assert.equal((await request(`/api/ai/conversations/${generatedConversationId}/messages`, { cookie: samCookie })).status, 404);
+    const rejectedVideoUrl = await request(`/api/ai/conversations/${generatedConversationId}/messages`, {
+      method: "POST",
+      cookie: alexCookie,
+      body: {
+        role: "assistant",
+        content: "Generated video",
+        attachments: [{
+          generated: true,
+          kind: "video",
+          prompt: "A sailboat",
+          mediaUrl: "https://127.0.0.1/private",
+        }],
+      },
+    });
+    assert.equal(rejectedVideoUrl.status, 400);
     assert.equal(providerRequest.headers.Authorization, "Bearer " + process.env.GROQ_API_KEY);
   } finally {
     globalThis.fetch = originalFetch;
@@ -1608,6 +1894,8 @@ test("authenticates users and persists social and direct-message actions", async
     else process.env.GROQ_API_KEY = previousApiKey;
     if (previousModel === undefined) delete process.env.GROQ_MODEL;
     else process.env.GROQ_MODEL = previousModel;
+    if (previousVisionModel === undefined) delete process.env.CLOUDFLARE_VISION_MODEL;
+    else process.env.CLOUDFLARE_VISION_MODEL = previousVisionModel;
     if (previousOpenAiKey === undefined) delete process.env.OPENAI_API_KEY;
     else process.env.OPENAI_API_KEY = previousOpenAiKey;
     if (previousCloudflareAccountId === undefined) delete process.env.CLOUDFLARE_ACCOUNT_ID;

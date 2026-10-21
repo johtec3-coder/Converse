@@ -426,6 +426,16 @@ CREATE TABLE user_preferences (
       updated_at BIGINT NOT NULL
     );
 
+CREATE TABLE profile_views (
+      profile_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      viewer_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      viewed_at BIGINT NOT NULL,
+      read_at BIGINT,
+      PRIMARY KEY (profile_user_id, viewer_user_id),
+      CHECK (profile_user_id <> viewer_user_id)
+    );
+CREATE INDEX profile_views_owner_time ON profile_views(profile_user_id, viewed_at DESC);
+
 CREATE TABLE verification_renewals (
       reference TEXT PRIMARY KEY,
       subscription_id TEXT NOT NULL REFERENCES verification_subscriptions(id),
@@ -499,6 +509,24 @@ CREATE TABLE message_hidden (
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       PRIMARY KEY (message_id, user_id)
     );
+
+CREATE TABLE non_direct_message_hidden (
+      message_type TEXT NOT NULL CHECK (message_type IN ('group', 'ai')),
+      message_id TEXT NOT NULL,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      PRIMARY KEY (message_type, message_id, user_id)
+    );
+
+CREATE TABLE saved_media (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK (kind IN ('image', 'video', 'file', 'link')),
+      label TEXT NOT NULL DEFAULT '',
+      media_json TEXT NOT NULL,
+      created_at BIGINT NOT NULL
+    );
+
+CREATE INDEX saved_media_user_created ON saved_media(user_id, created_at DESC);
 
 CREATE TABLE message_poll_votes (
       message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
@@ -641,6 +669,7 @@ ALTER TABLE public.safety_reports ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.sessions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.sponsor_campaigns ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.user_preferences ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.profile_views ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.verification_renewals ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.video_share_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.video_view_sessions ENABLE ROW LEVEL SECURITY;
@@ -650,6 +679,8 @@ ALTER TABLE public.chat_group_messages ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.comments ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.likes ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.message_hidden ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.non_direct_message_hidden ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.saved_media ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.message_poll_votes ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.promotion_deliveries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.promotion_events ENABLE ROW LEVEL SECURITY;

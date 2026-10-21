@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from "react";
+import { createPortal } from "react-dom";
 import { startAuthentication, startRegistration } from "@simplewebauthn/browser";
 import {
   Home, Search, Sparkles, MessageCircle, Bell, User,
@@ -20,7 +21,7 @@ import MediaFiltersPanel, { FilteredMediaExport } from "./mediaFilters.jsx";
 import { MEDIA_FILTERS } from "./mediaFilterCatalog.js";
 import VideoTemplateLibrary from "./VideoTemplateLibrary.jsx";
 import { VIDEO_TEMPLATE_CATEGORIES, VIDEO_TEMPLATES } from "./videoTemplateCatalog.js";
-import splashArtwork from "./assets/img.png";
+import splashArtwork from "./assets/splash.jpg";
 
 async function apiRequest(path, options = {}) {
   const response = await fetch(path, {
@@ -88,6 +89,70 @@ function saveBlob(blob, filename) {
   anchor.click();
   anchor.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
+async function readMediaAsDataUrl(source) {
+  if (typeof source !== "string" || !source) throw new Error("Media is unavailable.");
+  const response = await fetch(source);
+  if (!response.ok) throw new Error(`Media download failed (HTTP ${response.status}).`);
+  const blob = await response.blob();
+  if (!blob.size || blob.size > 8 * 1024 * 1024) throw new Error("Media must be between 1 byte and 8 MB to save.");
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => typeof reader.result === "string" ? resolve(reader.result) : reject(new Error("Media could not be read."));
+    reader.onerror = () => reject(new Error("Media could not be read."));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function readBlobAsDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => typeof reader.result === "string" ? resolve(reader.result) : reject(new Error("Media could not be read."));
+    reader.onerror = () => reject(new Error("Media could not be read."));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function prepareImageUpload(file, dataSaver = false) {
+  if (!dataSaver || !["image/jpeg", "image/png"].includes(file.type) || typeof createImageBitmap !== "function") {
+    return readBlobAsDataUrl(file);
+  }
+  const bitmap = await createImageBitmap(file);
+  try {
+    const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+    if (scale === 1 && file.size <= 450 * 1024) return readBlobAsDataUrl(file);
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("This browser could not prepare the photo for upload.");
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    const compressed = await new Promise((resolve, reject) => canvas.toBlob(
+      (blob) => blob ? resolve(blob) : reject(new Error("The photo could not be compressed.")),
+      "image/webp",
+      0.78,
+    ));
+    return readBlobAsDataUrl(compressed.type === "image/webp" && compressed.size < file.size ? compressed : file);
+  } finally {
+    bitmap.close();
+  }
+}
+
+async function downloadMediaToDevice(source, label) {
+  if (typeof source !== "string" || !source) throw new Error("Media is unavailable.");
+  const response = await fetch(source);
+  if (!response.ok) throw new Error(`Media download failed (HTTP ${response.status}).`);
+  const blob = await response.blob();
+  if (!blob.size) throw new Error("The downloaded file is empty.");
+  const safeName = (label || "converse-media").replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").slice(0, 100) || "converse-media";
+  const extension = blob.type === "video/mp4" ? ".mp4"
+    : blob.type === "video/webm" ? ".webm"
+      : blob.type === "image/png" ? ".png"
+        : blob.type === "image/jpeg" ? ".jpg"
+          : blob.type === "image/webp" ? ".webp"
+            : blob.type === "image/gif" ? ".gif" : "";
+  saveBlob(blob, /\.[a-z0-9]{2,5}$/i.test(safeName) ? safeName : `${safeName}${extension}`);
 }
 
 function openTemplateDraftDatabase() {
@@ -697,21 +762,46 @@ const NAV_ITEMS = [
 function messageMediaHistory(messages = []) {
   const urls = [];
   for (const message of messages) {
-    if (message.kind === "photo" && message.image) urls.push({ kind: "Photo", label: "Shared photo", url: message.image });
-    if (message.kind === "video" && message.video) urls.push({ kind: "Video", label: "Shared video", url: message.video });
-    if (message.kind === "file" && message.fileUrl) urls.push({ kind: "Document", label: message.fileName || "Shared document", url: message.fileUrl });
+    const image = message.image || message.payload?.image;
+    const video = message.video || message.payload?.video;
+    const fileUrl = message.fileUrl || message.payload?.fileUrl;
+    const fileName = message.fileName || message.payload?.fileName;
+    if ((message.kind === "photo" || message.kind === "image") && image) urls.push({ kind: "Photo", label: fileName || "Shared photo", url: image });
+    if (message.kind === "video" && video) urls.push({ kind: "Video", label: fileName || "Shared video", url: video });
+    if (message.kind === "file" && fileUrl) urls.push({ kind: "Document", label: fileName || "Shared document", url: fileUrl });
     for (const attachment of message.attachments || []) {
-      if (attachment.kind === "image" && attachment.dataUrl) urls.push({ kind: "Photo", label: attachment.fileName || "Shared photo", url: attachment.dataUrl });
+      const mediaUrl = attachment.mediaUrl || attachment.dataUrl;
+      if (attachment.generated && attachment.kind === "image" && mediaUrl) {
+        urls.push({ kind: "Photo", label: attachment.prompt || "Generated image", url: mediaUrl });
+      } else if (attachment.generated && attachment.kind === "video" && mediaUrl) {
+        urls.push({ kind: "Video", label: attachment.prompt || "Generated video", url: mediaUrl });
+      } else if (attachment.kind === "video" && mediaUrl) {
+        urls.push({ kind: "Video", label: attachment.fileName || "Shared video", url: mediaUrl });
+      } else if (attachment.kind === "image" && mediaUrl) {
+        urls.push({ kind: "Photo", label: attachment.fileName || "Shared photo", url: mediaUrl });
+      }
     }
     const text = message.text || message.content || "";
     const links = text.match(/https?:\/\/[^\s<>)\]]+/gi) || [];
     for (const url of links) urls.push({ kind: /\.(pdf|docx?|xlsx?|pptx?)(?:[?#]|$)/i.test(url) ? "Document" : "Link", label: url, url });
   }
-  return urls;
+  return [...new Map(urls.map((item) => [`${item.kind}:${item.url}`, item])).values()];
 }
 
-function MediaHistorySheet({ messages, onClose, onPreviewImage, t }) {
+function MediaHistorySheet({ messages, savedMedia = [], onClose, onPreviewImage, onSaveMedia, onDownloadMedia, onRemoveSavedMedia, t }) {
+  const [filter, setFilter] = useState("Media");
   const history = messageMediaHistory(messages);
+  const savedItems = savedMedia.map((item) => ({
+    id: item.id,
+    kind: item.kind === "image" ? "Photo" : "Video",
+    label: item.label,
+    url: item.media?.dataUrl,
+    saved: true,
+  }));
+  const categories = ["Media", "Docs", "Links", "Saved"];
+  const filteredHistory = filter === "Saved" ? savedItems
+    : history.filter((item) => filter === "Media" ? ["Photo", "Video"].includes(item.kind)
+      : filter === "Docs" ? item.kind === "Document" : item.kind === "Link");
   return (
     <div role="dialog" aria-modal="true" aria-label="Media, documents and links" onClick={onClose} style={{ position: "absolute", inset: 0, zIndex: 100, background: "rgba(0,0,0,0.62)", display: "flex", alignItems: "flex-end" }}>
       <div onClick={(event) => event.stopPropagation()} style={{ width: "100%", maxHeight: "78%", overflowY: "auto", padding: "10px 18px calc(20px + env(safe-area-inset-bottom))", border: `1px solid ${t.surfaceBorder}`, borderRadius: "22px 22px 0 0", background: t.bg, color: t.text }}>
@@ -719,16 +809,30 @@ function MediaHistorySheet({ messages, onClose, onPreviewImage, t }) {
           <strong style={{ font: "700 15px Inter, sans-serif" }}>Media, documents and links</strong>
           <button onClick={onClose} aria-label="Close history" style={{ border: 0, background: "none", color: t.text, cursor: "pointer" }}><X size={18} /></button>
         </div>
-        {history.length === 0 ? (
-          <div style={{ padding: "24px 4px", color: t.textDim, font: "12px Inter, sans-serif", textAlign: "center" }}>Shared media, documents and links will appear here.</div>
+        <div role="tablist" aria-label="Chat content categories" style={{ display: "flex", gap: 7, overflowX: "auto", paddingBottom: 12 }}>
+          {categories.map((category) => (
+            <button key={category} role="tab" aria-selected={filter === category} onClick={() => setFilter(category)} style={{ padding: "7px 12px", borderRadius: 18, border: `1px solid ${filter === category ? t.accent : t.surfaceBorder}`, background: filter === category ? `${t.accent}20` : t.surface, color: filter === category ? t.accent : t.textDim, font: "600 11px Inter, sans-serif", cursor: "pointer" }}>
+              {category}
+            </button>
+          ))}
+        </div>
+        {filteredHistory.length === 0 ? (
+          <div style={{ padding: "24px 4px", color: t.textDim, font: "12px Inter, sans-serif", textAlign: "center" }}>{filter === "Saved" ? "Media you save privately will appear here." : `Shared ${filter.toLowerCase()} will appear here.`}</div>
         ) : (
           <div style={{ display: "grid", gap: 7 }}>
-            {history.map((item, index) => (
-              <button key={`${item.url}-${index}`} onClick={() => item.kind === "Photo" ? onPreviewImage(item.url, item.label) : window.open(item.url, "_blank", "noopener,noreferrer")} style={{ minWidth: 0, display: "flex", alignItems: "center", gap: 10, padding: 10, border: `1px solid ${t.surfaceBorder}`, borderRadius: 12, background: t.surface, color: t.text, textAlign: "left", cursor: "pointer" }}>
-                {item.kind === "Photo" ? <ImageIcon size={17} color={t.accent} /> : item.kind === "Video" ? <Clapperboard size={17} color={t.accent} /> : item.kind === "Document" ? <FileType size={17} color={t.accent} /> : <Link2 size={17} color={t.accent} />}
-                <span style={{ minWidth: 0, flex: 1, font: "12px Inter, sans-serif", overflowWrap: "anywhere" }}>{item.label}</span>
-                <span style={{ flexShrink: 0, color: t.textDim, font: "10px Inter, sans-serif" }}>{item.kind}</span>
-              </button>
+            {filteredHistory.map((item, index) => (
+              <div key={`${item.url}-${item.id || index}`} style={{ minWidth: 0, display: "flex", alignItems: "center", gap: 8, padding: 9, border: `1px solid ${t.surfaceBorder}`, borderRadius: 12, background: t.surface }}>
+                <button onClick={() => item.kind === "Photo" ? onPreviewImage(item.url, item.label) : window.open(item.url, "_blank", "noopener,noreferrer")} aria-label={`Open ${item.kind.toLowerCase()}: ${item.label}`} style={{ minWidth: 0, flex: 1, display: "flex", alignItems: "center", gap: 9, padding: 0, border: 0, background: "none", color: t.text, textAlign: "left", cursor: "pointer" }}>
+                  {item.kind === "Photo" ? <ImageIcon size={17} color={t.accent} /> : item.kind === "Video" ? <Clapperboard size={17} color={t.accent} /> : item.kind === "Document" ? <FileType size={17} color={t.accent} /> : <Link2 size={17} color={t.accent} />}
+                  <span style={{ minWidth: 0, flex: 1, font: "12px Inter, sans-serif", overflowWrap: "anywhere" }}>{item.label}</span>
+                  <span style={{ flexShrink: 0, color: t.textDim, font: "10px Inter, sans-serif" }}>{item.kind}</span>
+                </button>
+                {["Photo", "Video"].includes(item.kind) && !item.saved && (
+                  <button onClick={() => onSaveMedia(item.kind === "Photo" ? "image" : "video", item.url, item.label)} aria-label={`Save ${item.kind.toLowerCase()} privately`} title="Save privately" style={{ border: 0, background: "none", color: t.textDim, cursor: "pointer", padding: 4 }}><Bookmark size={16} /></button>
+                )}
+                {item.url && <button onClick={() => onDownloadMedia(item.url, item.label)} aria-label={`Download ${item.kind.toLowerCase()}`} title="Download" style={{ border: 0, background: "none", color: t.textDim, cursor: "pointer", padding: 4 }}><Download size={16} /></button>}
+                {item.saved && <button onClick={() => onRemoveSavedMedia(item.id)} aria-label="Remove from saved media" title="Remove saved media" style={{ border: 0, background: "none", color: "#FF6B6B", cursor: "pointer", padding: 4 }}><Trash2 size={16} /></button>}
+              </div>
             ))}
           </div>
         )}
@@ -1855,7 +1959,7 @@ function LoginScreen({ t, themeMode, setThemeMode, language, setLanguage, onAuth
 /* ---------------------------------------------------------
    STORIES ROW
 --------------------------------------------------------- */
-function StoriesRow({ t, onGoLive, onOpenLive, onOpenStory, myStories, onAddStory, onViewMyStory }) {
+function StoriesRow({ t, onGoLive, onOpenLive, onOpenStory, myStories, onAddStory, onViewMyStory, dataSaver = false }) {
   const fileInputRef = useRef(null);
   const hasStories = myStories.length > 0;
   const [liveBroadcasts, setLiveBroadcasts] = useState([]);
@@ -1893,7 +1997,7 @@ function StoriesRow({ t, onGoLive, onOpenLive, onOpenStory, myStories, onAddStor
     if (files.length === 0) return;
     for (const file of files) {
       const isVideo = file.type.startsWith("video/");
-      const dataUrl = await readAsDataUrl(file);
+      const dataUrl = file.type.startsWith("image/") ? await prepareImageUpload(file, dataSaver) : await readAsDataUrl(file);
       if (isVideo) {
         const thumbnail = await extractVideoThumbnail(dataUrl);
         onAddStory({ type: "video", video: dataUrl, thumbnail });
@@ -2363,14 +2467,14 @@ function StoryViewerScreen({ stories, startIndex, onClose, chats, onDeleteStory,
    Swipe up/down (native scroll-snap) moves between videos;
    double-tap likes with a heart-burst animation.
 --------------------------------------------------------- */
-function VideoFeedSlide({ post, index, videoRefs, liked, onToggleLike, onDoubleTap, onLoadComments, onAddComment, onDeleteComment, onShare, onPlaybackStart, onPlaybackEnd, onOpenProfile, myUsername, myAvatarGrad, myAvatarImage, t }) {
+function VideoFeedSlide({ post, index, videoRefs, liked, onToggleLike, onDoubleTap, onLoadComments, onAddComment, onDeleteComment, onShare, onPlaybackStart, onPlaybackEnd, onOpenProfile, myUsername, myAvatarGrad, myAvatarImage, dataSaver, t }) {
   const lastTapRef = useRef(0);
   const tapTimeoutRef = useRef(null);
   const seekingRef = useRef(false);
   const [showBigHeart, setShowBigHeart] = useState(false);
   const [commentsOpen, setCommentsOpen] = useState(false);
   const [comments, setComments] = useState([]);
-  const [playing, setPlaying] = useState(true);
+  const [playing, setPlaying] = useState(false);
   const [showPlayIcon, setShowPlayIcon] = useState(false);
   const [ended, setEnded] = useState(false);
   const [duration, setDuration] = useState(0);
@@ -2469,13 +2573,14 @@ function VideoFeedSlide({ post, index, videoRefs, liked, onToggleLike, onDoubleT
       <video
         ref={(el) => { videoRefs.current[index] = el; }}
         src={post.video}
+        preload={dataSaver ? "none" : "metadata"}
         playsInline
         onPlay={() => { setPlaying(true); setEnded(false); onPlaybackStart(); }}
         onPause={() => { setPlaying(false); onPlaybackEnd(); }}
         onEnded={() => { setPlaying(false); setEnded(true); playVideoEndSound(); }}
         onLoadedMetadata={(e) => setDuration(e.currentTarget.duration || 0)}
         onTimeUpdate={(e) => { if (!seekingRef.current) setCurrentTime(e.currentTarget.currentTime); }}
-        style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover", filter: post.filter || "none" }}
+        style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "fill", background: "#000", filter: post.filter || "none" }}
       />
       <div style={{ position: "absolute", inset: 0, background: "linear-gradient(180deg, rgba(0,0,0,0.3) 0%, transparent 20%, transparent 55%, rgba(0,0,0,0.6) 100%)", pointerEvents: "none" }} />
 
@@ -2735,12 +2840,18 @@ function ShareSheet({ contentLabel, onClose, onSendToPerson, t }) {
   );
 }
 
-function VideoFeedScreen({ videos, startIndex, onClose, onOpenProfile, myUsername, myAvatarGrad, myAvatarImage, onToggleLike, onLoadComments, onAddComment, onDeleteComment, onShare, onStartView, onCompleteView, onStartPromotedView, onCompletePromotedView, t }) {
+function VideoFeedScreen({ videos, startIndex, onClose, onOpenProfile, myUsername, myAvatarGrad, myAvatarImage, onToggleLike, onLoadComments, onAddComment, onDeleteComment, onShare, onStartView, onCompleteView, onStartPromotedView, onCompletePromotedView, autoplay = true, dataSaver = false, t }) {
   const containerRef = useRef(null);
   const videoRefs = useRef({});
   const [likedMap, setLikedMap] = useState({});
   const [feedError, setFeedError] = useState("");
   const viewStates = useRef(new Map());
+
+  useEffect(() => {
+    if (!feedError) return undefined;
+    const timer = window.setTimeout(() => setFeedError(""), 5000);
+    return () => window.clearTimeout(timer);
+  }, [feedError]);
 
   const finishView = (index) => {
     const state = viewStates.current.get(index);
@@ -2801,7 +2912,7 @@ function VideoFeedScreen({ videos, startIndex, onClose, onOpenProfile, myUsernam
           const idx = Number(entry.target.dataset.index);
           const videoEl = videoRefs.current[idx];
           if (!videoEl) return;
-          if (entry.isIntersecting && entry.intersectionRatio > 0.6) {
+          if (entry.isIntersecting && entry.intersectionRatio > 0.6 && autoplay && !dataSaver) {
             videoEl.currentTime = 0;
             videoEl.play().then(() => beginView(idx)).catch(() => {});
           } else {
@@ -2814,7 +2925,7 @@ function VideoFeedScreen({ videos, startIndex, onClose, onOpenProfile, myUsernam
     );
     Array.from(el.children).forEach((child) => observer.observe(child));
     return () => observer.disconnect();
-  }, [videos]);
+  }, [videos, autoplay, dataSaver]);
 
   useEffect(() => () => {
     viewStates.current.forEach((state) => clearTimeout(state.timer));
@@ -2870,6 +2981,7 @@ function VideoFeedScreen({ videos, startIndex, onClose, onOpenProfile, myUsernam
             myUsername={myUsername}
             myAvatarGrad={myAvatarGrad}
             myAvatarImage={myAvatarImage}
+            dataSaver={dataSaver}
             t={t}
           />
         ))}
@@ -3158,7 +3270,7 @@ function CommentsSheet({ comments, onAdd, onDelete, onClose, onOpenProfile, myAv
   );
 }
 
-function CarouselVideoItem({ src, isActive, postId, mediaIndex, filter = "none", onOpenVideoFeed }) {
+function CarouselVideoItem({ src, isActive, postId, mediaIndex, filter = "none", dataSaver = false, onOpenVideoFeed }) {
   const videoRef = useRef(null);
   const [playing, setPlaying] = useState(false);
   const lastTapRef = useRef(0);
@@ -3200,7 +3312,7 @@ function CarouselVideoItem({ src, isActive, postId, mediaIndex, filter = "none",
 
   return (
     <button onClick={handleTap} style={{ position: "relative", width: "100%", height: "100%", background: "#000", border: "none", padding: 0, cursor: "pointer", display: "block" }}>
-      <video ref={videoRef} src={src} loop playsInline onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} style={{ width: "100%", height: "100%", objectFit: "cover", filter }} />
+      <video ref={videoRef} src={src} loop playsInline preload={dataSaver ? "none" : "metadata"} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} style={{ width: "100%", height: "100%", objectFit: "contain", background: "#000", filter }} />
       {!playing && (
         <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(0,0,0,0.15)" }}>
           <div style={{ width: 48, height: 48, borderRadius: "50%", background: "rgba(255,255,255,0.22)", backdropFilter: "blur(6px)", display: "flex", alignItems: "center", justifyContent: "center" }}>
@@ -3215,7 +3327,7 @@ function CarouselVideoItem({ src, isActive, postId, mediaIndex, filter = "none",
   );
 }
 
-function PostMediaCarousel({ media, postId, onOpenVideoFeed, onDownload, canDownload, t }) {
+function PostMediaCarousel({ media, postId, onOpenVideoFeed, onDownload, canDownload, dataSaver = false, t }) {
   const containerRef = useRef(null);
   const [activeIndex, setActiveIndex] = useState(0);
 
@@ -3236,7 +3348,7 @@ function PostMediaCarousel({ media, postId, onOpenVideoFeed, onDownload, canDown
         {media.map((m, i) => (
           <div key={i} style={{ position: "relative", width: "100%", height: "100%", flexShrink: 0, scrollSnapAlign: "start" }}>
             {m.isVideo ? (
-              <CarouselVideoItem src={m.dataUrl} isActive={i === activeIndex} postId={postId} mediaIndex={i} filter={m.filter} onOpenVideoFeed={onOpenVideoFeed} />
+              <CarouselVideoItem src={m.dataUrl} isActive={i === activeIndex} postId={postId} mediaIndex={i} filter={m.filter} dataSaver={dataSaver} onOpenVideoFeed={onOpenVideoFeed} />
             ) : (
               <img src={m.dataUrl} alt="" style={{ width: "100%", height: "100%", objectFit: "cover", filter: m.filter || "none" }} />
             )}
@@ -3265,7 +3377,7 @@ function PostMediaCarousel({ media, postId, onOpenVideoFeed, onDownload, canDown
   );
 }
 
-function InlineVideoPost({ post, onOpenVideoFeed, t }) {
+function InlineVideoPost({ post, onOpenVideoFeed, dataSaver = false, t }) {
   const videoRef = useRef(null);
   const lastTapRef = useRef(0);
   const [playing, setPlaying] = useState(false);
@@ -3307,11 +3419,11 @@ function InlineVideoPost({ post, onOpenVideoFeed, t }) {
         src={post.video}
         muted={muted}
         playsInline
-        preload="metadata"
+        preload={dataSaver ? "none" : "metadata"}
         onPlay={() => setEnded(false)}
         onEnded={() => { setPlaying(false); setEnded(true); playVideoEndSound(); }}
         onPause={() => setPlaying(false)}
-        style={{ width: "100%", height: "100%", objectFit: "cover", filter: post.filterCss || "none" }}
+        style={{ width: "100%", height: "100%", objectFit: "contain", background: "#000", filter: post.filterCss || "none" }}
       />
       {ended && (
         <div className="video-end-card" style={{ position: "absolute", inset: 0, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 6, background: "#000", color: "#fff", fontFamily: "'Inter', sans-serif", fontSize: 12.5, fontWeight: 600 }}>
@@ -3334,7 +3446,7 @@ function InlineVideoPost({ post, onOpenVideoFeed, t }) {
   );
 }
 
-function PostCard({ post, onOpenProfile, myUsername, myAvatarGrad, myAvatarImage, onEditPost, onDeletePost, onToggleLike, onToggleSave, onToggleRepost, onLoadComments, onAddComment, onDeleteComment, onOpenVideoFeed, onUseSound, t }) {
+function PostCard({ post, onOpenProfile, myUsername, myAvatarGrad, myAvatarImage, onEditPost, onDeletePost, onToggleLike, onToggleSave, onToggleRepost, onLoadComments, onAddComment, onDeleteComment, onOpenVideoFeed, onUseSound, dataSaver = false, t }) {
   const [liked, setLiked] = useState(post.liked || false);
   const [saved, setSaved] = useState(post.saved || false);
   const [reposted, setReposted] = useState(post.reposted || false);
@@ -3448,13 +3560,13 @@ function PostCard({ post, onOpenProfile, myUsername, myAvatarGrad, myAvatarImage
       )}
 
       {post.media && post.media.length > 1 ? (
-        <PostMediaCarousel media={post.media} postId={post.id} onOpenVideoFeed={onOpenVideoFeed} onDownload={downloadPostMedia} canDownload={!isMine} t={t} />
+        <PostMediaCarousel media={post.media} postId={post.id} onOpenVideoFeed={onOpenVideoFeed} onDownload={downloadPostMedia} canDownload={!isMine} dataSaver={dataSaver} t={t} />
       ) : post.image ? (
         <div style={{ position: "relative", width: "100%", aspectRatio: "4/5", borderRadius: 16, overflow: "hidden", marginBottom: 12 }}>
           <img src={post.image} alt="" style={{ width: "100%", height: "100%", objectFit: "cover", filter: post.filterCss || "none" }} />
         </div>
       ) : post.video ? (
-        <InlineVideoPost post={post} onOpenVideoFeed={onOpenVideoFeed} t={t} />
+        <InlineVideoPost post={post} onOpenVideoFeed={onOpenVideoFeed} dataSaver={dataSaver} t={t} />
       ) : null}
 
       {!post.image && !post.video && (post.type === "photo" || post.type === "carousel" || post.type === "video") && (
@@ -3621,11 +3733,11 @@ function PostCard({ post, onOpenProfile, myUsername, myAvatarGrad, myAvatarImage
 /* ---------------------------------------------------------
    HOME SCREEN
 --------------------------------------------------------- */
-function HomeScreen({ t, posts, onOpenProfile, myUsername, myAvatarGrad, myAvatarImage, onEditPost, onDeletePost, onToggleLike, onToggleSave, onToggleRepost, onLoadComments, onAddComment, onDeleteComment, onOpenVideoFeed, onUseSound }) {
+function HomeScreen({ t, posts, onOpenProfile, myUsername, myAvatarGrad, myAvatarImage, onEditPost, onDeletePost, onToggleLike, onToggleSave, onToggleRepost, onLoadComments, onAddComment, onDeleteComment, onOpenVideoFeed, onUseSound, dataSaver = false }) {
   return (
     <div>
       {posts.map((p) => (
-        <PostCard key={p.id} post={p} onOpenProfile={onOpenProfile} myUsername={myUsername} myAvatarGrad={myAvatarGrad} myAvatarImage={myAvatarImage} onEditPost={onEditPost} onDeletePost={onDeletePost} onToggleLike={onToggleLike} onToggleSave={onToggleSave} onToggleRepost={onToggleRepost} onLoadComments={onLoadComments} onAddComment={onAddComment} onDeleteComment={onDeleteComment} onOpenVideoFeed={onOpenVideoFeed} onUseSound={onUseSound} t={t} />
+        <PostCard key={p.id} post={p} onOpenProfile={onOpenProfile} myUsername={myUsername} myAvatarGrad={myAvatarGrad} myAvatarImage={myAvatarImage} onEditPost={onEditPost} onDeletePost={onDeletePost} onToggleLike={onToggleLike} onToggleSave={onToggleSave} onToggleRepost={onToggleRepost} onLoadComments={onLoadComments} onAddComment={onAddComment} onDeleteComment={onDeleteComment} onOpenVideoFeed={onOpenVideoFeed} onUseSound={onUseSound} dataSaver={dataSaver} t={t} />
       ))}
       <div style={{ padding: 28, textAlign: "center" }}>
         <span style={{ fontSize: 12, color: t.textDim, fontFamily: "'Inter', sans-serif" }}>You're all caught up ✨</span>
@@ -3973,7 +4085,7 @@ function CallOverlay({ chat, kind, onEnd, t }) {
   );
 }
 
-function AttachSheet({ onClose, onPick, t }) {
+function AttachSheet({ onClose, onPick, dataSaver = false, t }) {
   const [step, setStep] = useState("menu");
   const [question, setQuestion] = useState("");
   const [opt1, setOpt1] = useState("");
@@ -4044,7 +4156,7 @@ function AttachSheet({ onClose, onPick, t }) {
     const file = e.target.files && e.target.files[0];
     e.target.value = "";
     if (!file) return;
-    const dataUrl = await readAsDataUrl(file);
+    const dataUrl = await prepareImageUpload(file, dataSaver);
     onPick("photo", { image: dataUrl });
   };
 
@@ -4156,7 +4268,7 @@ function AttachSheet({ onClose, onPick, t }) {
   );
 }
 
-function ChatOptionsSheet({ chat, appearance, onClose, onUpdateChat, onUpdateAppearance, onBack, t }) {
+function ChatOptionsSheet({ chat, appearance, onClose, onUpdateChat, onUpdateAppearance, onClearChat, onBack, t }) {
   const [confirmAction, setConfirmAction] = useState(null); // 'block' | 'report' | 'clear'
   const [toast, setToast] = useState("");
   const [appearanceOpen, setAppearanceOpen] = useState(false);
@@ -4257,7 +4369,17 @@ function ChatOptionsSheet({ chat, appearance, onClose, onUpdateChat, onUpdateApp
           body="All messages will be removed from your view. This can't be undone."
           confirmLabel="Clear chat"
           danger
-          onConfirm={() => { onUpdateChat(chat.id, { messages: [] }); setConfirmAction(null); onClose(); }}
+          onConfirm={async () => {
+            try {
+              await onClearChat(chat.id);
+              onUpdateChat(chat.id, { messages: [] });
+              setConfirmAction(null);
+              onClose();
+              showToast("Chat cleared from your view");
+            } catch (error) {
+              showToast(error.message || "Chat could not be cleared.");
+            }
+          }}
           onCancel={() => setConfirmAction(null)}
           t={t}
         />
@@ -4306,17 +4428,85 @@ function ChatOptionsSheet({ chat, appearance, onClose, onUpdateChat, onUpdateApp
   );
 }
 
-function MessageActionsSheet({ message, isMine, onClose, onEdit, onDelete, onForward, onCopy, t }) {
+function messageActionMedia(message) {
+  const attachment = (message.attachments || []).find((item) => item.mediaUrl || item.dataUrl);
+  if (attachment) return {
+    kind: attachment.kind || (attachment.generated ? attachment.kind : "image"),
+    url: attachment.mediaUrl || attachment.dataUrl,
+    label: attachment.prompt || attachment.fileName || "Shared media",
+  };
+  if (message.image) return { kind: "image", url: message.image, label: message.fileName || "Shared photo" };
+  if (message.video) return { kind: "video", url: message.video, label: message.fileName || "Shared video" };
+  if (message.fileUrl) return { kind: "file", url: message.fileUrl, label: message.fileName || "Shared file" };
+  return null;
+}
+
+async function copyMessageContent(message) {
+  const media = messageActionMedia(message || {});
+  if (media?.kind === "image" && navigator.clipboard?.write && typeof ClipboardItem !== "undefined") {
+    try {
+      const response = await fetch(media.url);
+      if (!response.ok) throw new Error(`Image could not be read (HTTP ${response.status}).`);
+      const blob = await response.blob();
+      let pngBlob = blob;
+      if (blob.type !== "image/png") {
+        if (typeof createImageBitmap !== "function") throw new Error("Image clipboard format is unavailable.");
+        const bitmap = await createImageBitmap(blob);
+        const canvas = document.createElement("canvas");
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        canvas.getContext("2d")?.drawImage(bitmap, 0, 0);
+        bitmap.close();
+        pngBlob = await new Promise((resolve, reject) => canvas.toBlob(
+          (value) => value ? resolve(value) : reject(new Error("Image conversion failed.")),
+          "image/png",
+        ));
+      }
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob })]);
+      return "Image copied";
+    } catch {
+      const fallback = typeof media.url === "string" && !media.url.startsWith("data:")
+        ? media.url
+        : message?.text || message?.content || "";
+      if (!fallback || !navigator.clipboard?.writeText) throw new Error("Image copy is unavailable in this browser.");
+      await navigator.clipboard.writeText(fallback);
+      return fallback === media.url
+        ? "Image copy is unavailable; media link copied"
+        : "Image copy is unavailable; message text copied";
+    }
+  }
+  const value = media?.url || message?.text || message?.content || "";
+  if (!value || !navigator.clipboard?.writeText) throw new Error("Clipboard access is unavailable.");
+  await navigator.clipboard.writeText(value);
+  return media ? "Media link copied" : "Copied";
+}
+
+function MessageActionsSheet({ message, isMine, onClose, onEdit, onDelete, onForward, onCopy, onSaveMedia, onDownloadMedia, t }) {
   const isTextLike = !message.voice && !message.kind && !message.unsent;
+  const media = messageActionMedia(message);
   return (
     <div style={{ position: "absolute", inset: 0, zIndex: 85, background: "rgba(0,0,0,0.5)", display: "flex", alignItems: "flex-end", justifyContent: "center" }} onClick={onClose}>
       <div onClick={(e) => e.stopPropagation()} style={{ width: "100%", background: t.bg, backgroundImage: t.bgGradient, borderTopLeftRadius: 24, borderTopRightRadius: 24, border: `1px solid ${t.surfaceBorder}`, padding: "8px 20px calc(22px + env(safe-area-inset-bottom))" }}>
         <div style={{ width: 36, height: 4, borderRadius: 2, background: t.surfaceBorder, margin: "6px auto 14px" }} />
 
-        {isTextLike && (
+        {(isTextLike || message.text || media) && (
           <button onClick={onCopy} style={{ width: "100%", display: "flex", alignItems: "center", gap: 12, padding: "11px 4px", background: "none", border: "none", cursor: "pointer", textAlign: "left" }}>
             <Copy size={17} color={t.textDim} />
-            <span style={{ fontFamily: "'Inter', sans-serif", fontSize: 13.5, color: t.text }}>Copy</span>
+            <span style={{ fontFamily: "'Inter', sans-serif", fontSize: 13.5, color: t.text }}>Copy image, media link or text</span>
+          </button>
+        )}
+
+        {media && ["image", "video"].includes(media.kind) && (
+          <button onClick={() => onSaveMedia(media.kind, media.url, media.label)} style={{ width: "100%", display: "flex", alignItems: "center", gap: 12, padding: "11px 4px", background: "none", border: "none", cursor: "pointer", textAlign: "left" }}>
+            <Bookmark size={17} color={t.textDim} />
+            <span style={{ fontFamily: "'Inter', sans-serif", fontSize: 13.5, color: t.text }}>Save privately</span>
+          </button>
+        )}
+
+        {media && (
+          <button onClick={() => onDownloadMedia(media.url, media.label)} style={{ width: "100%", display: "flex", alignItems: "center", gap: 12, padding: "11px 4px", background: "none", border: "none", cursor: "pointer", textAlign: "left" }}>
+            <Download size={17} color={t.textDim} />
+            <span style={{ fontFamily: "'Inter', sans-serif", fontSize: 13.5, color: t.text }}>Download to device</span>
           </button>
         )}
 
@@ -4325,7 +4515,7 @@ function MessageActionsSheet({ message, isMine, onClose, onEdit, onDelete, onFor
           <span style={{ fontFamily: "'Inter', sans-serif", fontSize: 13.5, color: t.text }}>Forward</span>
         </button>
 
-        {isMine && isTextLike && (
+        {isMine && isTextLike && onEdit && (
           <button onClick={onEdit} style={{ width: "100%", display: "flex", alignItems: "center", gap: 12, padding: "11px 4px", background: "none", border: "none", cursor: "pointer", textAlign: "left" }}>
             <Pencil size={17} color={t.textDim} />
             <span style={{ fontFamily: "'Inter', sans-serif", fontSize: 13.5, color: t.text }}>Edit</span>
@@ -4352,7 +4542,7 @@ function MessageActionsSheet({ message, isMine, onClose, onEdit, onDelete, onFor
   );
 }
 
-function ForwardSheet({ chats, currentChatId, onClose, onPick, t }) {
+function ForwardSheet({ chats, currentChatId, onClose, onPick, onPickAI, includeAI = false, t }) {
   const targets = chats.filter((c) => c.id !== currentChatId);
   return (
     <div style={{ position: "absolute", inset: 0, zIndex: 88, background: "rgba(0,0,0,0.55)", display: "flex", alignItems: "flex-end", justifyContent: "center" }}>
@@ -4362,8 +4552,14 @@ function ForwardSheet({ chats, currentChatId, onClose, onPick, t }) {
           <span style={{ fontFamily: "'Space Grotesk', sans-serif", fontWeight: 700, fontSize: 15, color: t.text }}>Forward to…</span>
         </div>
         <div style={{ overflowY: "auto", padding: "6px 20px 20px" }}>
+          {includeAI && (
+            <button onClick={onPickAI} style={{ width: "100%", display: "flex", alignItems: "center", gap: 12, padding: "9px 0", background: "none", border: "none", cursor: "pointer", textAlign: "left" }}>
+              <div style={{ width: 38, height: 38, display: "grid", placeItems: "center", borderRadius: 14, background: `${t.accent}20`, color: t.accent }}><Sparkles size={18} /></div>
+              <span style={{ fontFamily: "'Inter', sans-serif", fontWeight: 600, fontSize: 13.5, color: t.text }}>Martin AI</span>
+            </button>
+          )}
           {targets.length === 0 ? (
-            <div style={{ padding: "24px 4px", fontFamily: "'Inter', sans-serif", fontSize: 12.5, color: t.textDim, textAlign: "center" }}>No other conversations yet</div>
+            includeAI ? null : <div style={{ padding: "24px 4px", fontFamily: "'Inter', sans-serif", fontSize: 12.5, color: t.textDim, textAlign: "center" }}>No other conversations yet</div>
           ) : (
             targets.map((c) => (
               <button key={c.id} onClick={() => onPick(c.id)} style={{ width: "100%", display: "flex", alignItems: "center", gap: 12, padding: "9px 0", background: "none", border: "none", cursor: "pointer", textAlign: "left" }}>
@@ -4383,7 +4579,7 @@ function ForwardSheet({ chats, currentChatId, onClose, onPick, t }) {
   );
 }
 
-function ChatConversation({ chat, allChats, appearance, onBack, onSend, onVotePoll, onOpenProfile, onUpdateChat, onUpdateAppearance, onEditMessage, onDeleteMessage, onForwardMessage, onPreviewImage, t }) {
+function ChatConversation({ chat, allChats, appearance, savedMedia, dataSaver = false, onBack, onSend, onVotePoll, onOpenProfile, onUpdateChat, onUpdateAppearance, onClearChat, onEditMessage, onDeleteMessage, onForwardMessage, onForwardToAI, onSaveMedia, onDownloadMedia, onRemoveSavedMedia, onPreviewImage, t }) {
   const [text, setText] = useState("");
   const voiceRec = useVoiceRecorder();
   const [call, setCall] = useState(null);
@@ -4435,18 +4631,24 @@ function ChatConversation({ chat, allChats, appearance, onBack, onSend, onVotePo
     if (result) onSend(chat.id, { voice: true, duration: result.duration, audioUrl: result.audioUrl });
   };
 
-  const handleCopy = () => {
-    if (actionMessage?.text) {
-      try { navigator.clipboard.writeText(actionMessage.text); } catch (e) {}
+  const handleCopy = async () => {
+    try {
+      const result = await copyMessageContent(actionMessage);
+      setActionMessage(null);
+      showToast(result);
+    } catch (error) {
+      showToast(error.message || "Could not copy this message.");
     }
-    setActionMessage(null);
-    showToast("Copied");
   };
 
-  const handleDeleteChoice = (scope) => {
-    onDeleteMessage(chat.id, actionMessage.id, scope);
-    setActionMessage(null);
-    showToast(scope === "everyone" ? "Message unsent" : "Message deleted");
+  const handleDeleteChoice = async (scope) => {
+    try {
+      await onDeleteMessage(chat.id, actionMessage.id, scope);
+      setActionMessage(null);
+      showToast(scope === "everyone" ? "Message unsent" : "Message deleted from your view");
+    } catch (error) {
+      showToast(error.message || "Message could not be deleted.");
+    }
   };
 
   const handleEditOpen = () => {
@@ -4461,11 +4663,57 @@ function ChatConversation({ chat, allChats, appearance, onBack, onSend, onVotePo
     setEditingMessage(null);
   };
 
-  const handleForwardPick = (targetChatId) => {
-    onForwardMessage(forwardingMessage, targetChatId);
-    setForwardingMessage(null);
-    setActionMessage(null);
-    showToast("Message forwarded");
+  const handleForwardPick = async (targetChatId) => {
+    try {
+      const forwarded = await onForwardMessage(forwardingMessage, targetChatId);
+      if (!forwarded) throw new Error("Message could not be forwarded.");
+      setForwardingMessage(null);
+      setActionMessage(null);
+      showToast("Message forwarded");
+    } catch (error) {
+      showToast(error.message || "Message could not be forwarded.");
+    }
+  };
+
+  const handleForwardAI = async () => {
+    try {
+      const forwarded = await onForwardToAI(forwardingMessage, chat);
+      if (!forwarded) throw new Error("Message could not be forwarded to Martin AI.");
+      setForwardingMessage(null);
+      setActionMessage(null);
+      showToast("Message forwarded to Martin AI");
+    } catch (error) {
+      showToast(error.message || "Message could not be forwarded to Martin AI.");
+    }
+  };
+
+  const handleSaveMediaAction = async (...args) => {
+    try {
+      await onSaveMedia(...args);
+      setActionMessage(null);
+      showToast("Saved privately");
+    } catch (error) {
+      showToast(error.message || "Media could not be saved.");
+    }
+  };
+
+  const handleDownloadMediaAction = async (...args) => {
+    try {
+      await onDownloadMedia(...args);
+      setActionMessage(null);
+      showToast("Download started");
+    } catch (error) {
+      showToast(error.message || "Download failed.");
+    }
+  };
+
+  const handleRemoveSavedMediaAction = async (mediaId) => {
+    try {
+      await onRemoveSavedMedia(mediaId);
+      showToast("Removed from saved media");
+    } catch (error) {
+      showToast(error.message || "Saved media could not be removed.");
+    }
   };
 
   const handleAttachPick = (key, payload) => {
@@ -4824,11 +5072,11 @@ function ChatConversation({ chat, allChats, appearance, onBack, onSend, onVotePo
         )}
       </div>
 
-      {attachOpen && <AttachSheet onClose={() => setAttachOpen(false)} onPick={handleAttachPick} t={t} />}
+      {attachOpen && <AttachSheet onClose={() => setAttachOpen(false)} onPick={handleAttachPick} dataSaver={dataSaver} t={t} />}
 
-      {historyOpen && <MediaHistorySheet messages={chat.messages} onPreviewImage={onPreviewImage} onClose={() => setHistoryOpen(false)} t={t} />}
+      {historyOpen && <MediaHistorySheet messages={chat.messages} savedMedia={savedMedia} onPreviewImage={onPreviewImage} onSaveMedia={handleSaveMediaAction} onDownloadMedia={handleDownloadMediaAction} onRemoveSavedMedia={handleRemoveSavedMediaAction} onClose={() => setHistoryOpen(false)} t={t} />}
 
-      {optionsOpen && <ChatOptionsSheet chat={chat} appearance={appearance} onClose={() => setOptionsOpen(false)} onUpdateChat={onUpdateChat} onUpdateAppearance={onUpdateAppearance} t={t} />}
+      {optionsOpen && <ChatOptionsSheet chat={chat} appearance={appearance} onClose={() => setOptionsOpen(false)} onUpdateChat={onUpdateChat} onUpdateAppearance={onUpdateAppearance} onClearChat={onClearChat} t={t} />}
 
       {actionMessage && (
         <MessageActionsSheet
@@ -4836,15 +5084,17 @@ function ChatConversation({ chat, allChats, appearance, onBack, onSend, onVotePo
           isMine={actionMessage.from === "me"}
           onClose={() => setActionMessage(null)}
           onCopy={handleCopy}
-          onEdit={handleEditOpen}
+          onEdit={chat.isGroup ? undefined : handleEditOpen}
           onDelete={handleDeleteChoice}
           onForward={() => setForwardingMessage(actionMessage)}
+          onSaveMedia={handleSaveMediaAction}
+          onDownloadMedia={handleDownloadMediaAction}
           t={t}
         />
       )}
 
       {forwardingMessage && (
-        <ForwardSheet chats={allChats} currentChatId={chat.id} onClose={() => setForwardingMessage(null)} onPick={handleForwardPick} t={t} />
+        <ForwardSheet chats={allChats} currentChatId={chat.id} includeAI onPickAI={handleForwardAI} onClose={() => setForwardingMessage(null)} onPick={handleForwardPick} t={t} />
       )}
 
       {toast && (
@@ -5322,8 +5572,39 @@ function martinStateBlock({ mood, moodId, tone, userName }) {
   return lines.filter(Boolean).join("\n");
 }
 
+async function prepareMartinVisionImage(dataUrl) {
+  const image = await new Promise((resolve, reject) => {
+    const loadedImage = new Image();
+    loadedImage.onload = () => resolve(loadedImage);
+    loadedImage.onerror = () => reject(new Error("Martin-AI couldn't prepare this photo for analysis. Try another image."));
+    loadedImage.src = dataUrl;
+  });
+  const longestSide = Math.max(image.naturalWidth, image.naturalHeight);
+  if (!longestSide) throw new Error("Martin-AI couldn't read this photo. Try another image.");
+  const canvas = document.createElement("canvas");
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("Photo analysis is unavailable in this browser.");
+  for (const size of [1024, 896, 768, 640, 512]) {
+    const scale = Math.min(1, size / longestSide);
+    canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+    context.fillStyle = "#fff";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    for (const quality of [0.78, 0.62, 0.48]) {
+      const compressed = canvas.toDataURL("image/jpeg", quality);
+      if (compressed.length <= 600_000) return compressed;
+    }
+  }
+  throw new Error("This photo is too detailed to prepare for analysis. Try cropping it or uploading a smaller image.");
+}
+
 // Single raw call to the model. Returns { text, mood }.
-async function martinRawCall(history, system) {
+async function martinRawCall(history, system, image) {
+  const messages = history.map((message, index) => ({
+    ...message,
+    ...(image && index === history.length - 1 && message.role === "user" ? { image } : {}),
+  }));
   const res = await fetch("/api/chat", {
     method: "POST",
     credentials: "include",
@@ -5331,7 +5612,7 @@ async function martinRawCall(history, system) {
     body: JSON.stringify({
       max_tokens: 1200,
       system,
-      messages: history,
+      messages,
     }),
   });
   const data = await res.json().catch(() => ({}));
@@ -5345,10 +5626,10 @@ async function martinRawCall(history, system) {
 }
 
 // Retain a bounded recent context so long conversations fit the chat API's 40-message limit.
-async function callMartinAI(history, state) {
+async function callMartinAI(history, state, image) {
   const context = history.slice(-36);
   const system = `${MARTIN_SYSTEM_PROMPT}\n\n${martinStateBlock(state)}`;
-  return martinRawCall(context, system);
+  return martinRawCall(context, system, image);
 }
 
 async function callMartinAIEditPlan(instruction) {
@@ -5590,7 +5871,7 @@ function PhotoEditorSheet({ onClose, t }) {
   );
 }
 
-function MartinAIScreen({ messages, loading, onSend, conversations, activeConversationId, onSelectConversation, onNewConversation, onRenameConversation, onDeleteConversation, onPreviewImage, appearance, moodId = "happy", t }) {
+function MartinAIScreen({ messages, loading, onSend, onSaveGenerated, conversations, activeConversationId, allChats, savedMedia, dataSaver = false, onClearChat, onDeleteMessage, onForwardMessage, onSaveMedia, onDownloadMedia, onRemoveSavedMedia, onSelectConversation, onNewConversation, onRenameConversation, onDeleteConversation, onPreviewImage, appearance, moodId = "happy", t }) {
   const [text, setText] = useState("");
   const [toast, setToast] = useState("");
   const [voiceListening, setVoiceListening] = useState(false);
@@ -5604,8 +5885,18 @@ function MartinAIScreen({ messages, loading, onSend, conversations, activeConver
   const [genElapsed, setGenElapsed] = useState(0);
   const generationAbortRef = useRef(null);
   const speechRecognitionRef = useRef(null);
-  const [generated, setGenerated] = useState([]);
+  const generated = messages.flatMap((message) => (message.attachments || [])
+    .filter((attachment) => attachment.generated)
+    .map((attachment, index) => ({
+      id: `${message.id}-${index}`,
+      prompt: attachment.prompt,
+      kind: attachment.kind,
+      mediaUrl: attachment.mediaUrl || attachment.dataUrl,
+    })));
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [actionMessage, setActionMessage] = useState(null);
+  const [forwardingMessage, setForwardingMessage] = useState(null);
+  const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const [pendingImage, setPendingImage] = useState(null);
   const scrollRef = useRef(null);
   const photoInputRef = useRef(null);
@@ -5636,6 +5927,46 @@ function MartinAIScreen({ messages, loading, onSend, conversations, activeConver
     setTimeout(() => setToast(""), 2200);
   };
 
+  const handleCopyAIMessage = async () => {
+    try {
+      const result = await copyMessageContent(actionMessage);
+      setActionMessage(null);
+      showToast(result);
+    } catch (error) {
+      showToast(error.message || "Could not copy this message.");
+    }
+  };
+
+  const handleDeleteAIChoice = async (scope) => {
+    try {
+      await onDeleteMessage(actionMessage.id, scope);
+      setActionMessage(null);
+      showToast(scope === "everyone" ? "Message removed" : "Message hidden");
+    } catch (error) {
+      showToast(error.message || "Message could not be deleted.");
+    }
+  };
+
+  const handleSaveAIMedia = async (...args) => {
+    try {
+      await onSaveMedia(...args);
+      setActionMessage(null);
+      showToast("Saved privately");
+    } catch (error) {
+      showToast(error.message || "Media could not be saved.");
+    }
+  };
+
+  const handleDownloadAIMedia = async (...args) => {
+    try {
+      await onDownloadMedia(...args);
+      setActionMessage(null);
+      showToast("Download started");
+    } catch (error) {
+      showToast(error.message || "Download failed.");
+    }
+  };
+
   const submit = (overrideText) => {
     const value = (overrideText ?? text).trim();
     if ((!value && !pendingImage) || loading) return;
@@ -5652,17 +5983,12 @@ function MartinAIScreen({ messages, loading, onSend, conversations, activeConver
       showToast("Choose an image file.");
       return;
     }
-    if (file.size > 3.5 * 1024 * 1024) {
-      showToast("AI chat photos must be 3.5 MB or smaller.");
-      return;
-    }
     try {
-      const dataUrl = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
-        reader.onerror = () => reject(new Error("This photo could not be read."));
-        reader.readAsDataURL(file);
-      });
+      const dataUrl = await prepareImageUpload(file, dataSaver);
+      if (Math.floor((dataUrl.split(",")[1]?.length || 0) * 0.75) > 3.5 * 1024 * 1024) {
+        showToast("AI chat photos must be 3.5 MB or smaller. Turn on Data saver to reduce photo sizes.");
+        return;
+      }
       setPendingImage({ dataUrl, fileName: file.name });
     } catch (error) {
       showToast(error.message);
@@ -5727,7 +6053,7 @@ function MartinAIScreen({ messages, loading, onSend, conversations, activeConver
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ kind: genKind, prompt: genPrompt.trim() }),
+        body: JSON.stringify({ kind: genKind, prompt: genPrompt.trim(), dataSaver }),
         signal: controller.signal,
       });
       let result = await response.json().catch(() => ({}));
@@ -5747,7 +6073,17 @@ function MartinAIScreen({ messages, loading, onSend, conversations, activeConver
         }
       }
       if (typeof result.mediaUrl !== "string") throw new Error("The media provider returned no generated media.");
-      setGenerated((prev) => [{ id: Date.now(), prompt: genPrompt.trim(), kind: genKind, mediaUrl: result.mediaUrl }, ...prev]);
+      let generatedMediaUrl = result.mediaUrl;
+      if (genKind === "image" && dataSaver && generatedMediaUrl.startsWith("data:image/")) {
+        const generatedBlob = await fetch(generatedMediaUrl).then((imageResponse) => imageResponse.blob());
+        generatedMediaUrl = await prepareImageUpload(generatedBlob, true);
+      }
+      await onSaveGenerated({
+        conversationId: activeConversationId,
+        prompt: genPrompt.trim(),
+        kind: genKind,
+        mediaUrl: generatedMediaUrl,
+      });
       setGenPrompt("");
     } catch (error) {
       setGenError(error.name === "AbortError"
@@ -5763,7 +6099,9 @@ function MartinAIScreen({ messages, loading, onSend, conversations, activeConver
     <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0, position: "relative", paddingBottom: 68, boxSizing: "border-box" }}>
       <input ref={photoInputRef} type="file" accept="image/*" capture="environment" onChange={selectPhoto} style={{ display: "none" }} />
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "7px 12px", borderBottom: `1px solid ${t.divider}`, background: t.surfaceStrong }}>
-        <span style={{ width: 38 }} />
+        <button onClick={() => setClearConfirmOpen(true)} disabled={!activeConversationId || messages.length === 0} aria-label="Clear Martin AI conversation" title="Clear this conversation from your view" style={{ width: 38, height: 38, border: 0, background: "none", color: t.textDim, cursor: "pointer", opacity: activeConversationId && messages.length ? 1 : 0.45 }}>
+          <Trash2 size={17} />
+        </button>
         <button onClick={() => onPreviewImage(MARTIN_AI_MARK, "Martin AI profile picture")} aria-label="View Martin AI profile picture" title="Martin AI profile picture" style={{ width: 38, height: 38, padding: 0, border: `1px solid ${t.surfaceBorder}`, borderRadius: "50%", overflow: "hidden", background: "#000", cursor: "zoom-in" }}>
           <img src={MARTIN_AI_MARK} alt="Martin AI" style={{ display: "block", width: "100%", height: "100%", objectFit: "cover" }} />
         </button>
@@ -5828,8 +6166,18 @@ function MartinAIScreen({ messages, loading, onSend, conversations, activeConver
           </div>
         )}
 
-        {mode === "generate" && (
-          <div style={{ padding: "6px 0 10px" }}>
+        {mode === "generate" && createPortal((
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Create image or video"
+            onClick={() => setMode(null)}
+            style={{ position: "fixed", inset: 0, zIndex: 110, display: "flex", alignItems: "center", justifyContent: "center", padding: 12, background: "rgba(0,0,0,0.68)" }}
+          >
+            <div
+              onClick={(event) => event.stopPropagation()}
+              style={{ width: "min(100%, 560px)", maxHeight: "100%", overflowY: "auto", padding: "12px 16px calc(16px + env(safe-area-inset-bottom))", borderRadius: 20, background: t.bg, color: t.text, boxSizing: "border-box" }}
+            >
             <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 12 }}>
               <button onClick={() => setMode(null)} style={{ background: "none", border: "none", cursor: "pointer", display: "flex", padding: 4 }}>
                 <ChevronLeft size={18} color={t.text} />
@@ -5955,9 +6303,12 @@ function MartinAIScreen({ messages, loading, onSend, conversations, activeConver
               <div role="alert" style={{ padding: "10px 12px", marginBottom: 10, borderRadius: 12, background: "rgba(255,77,77,0.1)", color: "#FF6B6B", fontFamily: "'Inter', sans-serif", fontSize: 12, lineHeight: 1.45 }}>
                 {genError}
                 {genKind === "image" && /quota|rate limit/i.test(genError) && (
-                  <div style={{ marginTop: 6 }}>
+                  <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 6, marginTop: 8 }}>
                     <a href="https://platform.openai.com/settings/organization/billing/overview" target="_blank" rel="noopener noreferrer" style={{ color: "#FF8A8A", fontWeight: 700 }}>
                       Check OpenAI API billing and usage
+                    </a>
+                    <a href="https://developers.cloudflare.com/workers-ai/get-started/rest-api/" target="_blank" rel="noopener noreferrer" style={{ color: "#FF8A8A", fontWeight: 700 }}>
+                      Set up free Cloudflare image generation
                     </a>
                   </div>
                 )}
@@ -5977,7 +6328,8 @@ function MartinAIScreen({ messages, loading, onSend, conversations, activeConver
               ))}
             </div>
           </div>
-        )}
+          </div>
+        ), document.body)}
 
         {messages.length > 0 && (() => {
           const mood = MARTIN_MOODS[moodId] || MARTIN_MOODS.happy;
@@ -6013,13 +6365,20 @@ function MartinAIScreen({ messages, loading, onSend, conversations, activeConver
               }}
             >
               {m.attachments?.map((attachment, index) => (
-                <button key={`${attachment.fileName}-${index}`} onClick={() => onPreviewImage(attachment.dataUrl, attachment.fileName || "Shared photo")} aria-label={`View ${attachment.fileName || "shared photo"}`} style={{ display: "block", width: "min(220px, 100%)", marginBottom: m.content ? 8 : 0, padding: 0, border: 0, borderRadius: 10, overflow: "hidden", background: "#000", cursor: "zoom-in" }}>
-                  <img src={attachment.dataUrl} alt={attachment.fileName || "Shared photo"} style={{ display: "block", width: "100%", maxHeight: 240, objectFit: "cover" }} />
-                </button>
+                attachment.generated && attachment.kind === "video"
+                  ? <video key={`${attachment.prompt}-${index}`} src={attachment.mediaUrl} controls playsInline style={{ display: "block", width: "min(300px, 100%)", maxHeight: 260, marginBottom: m.content ? 8 : 0, borderRadius: 10, background: "#000" }} />
+                  : <button key={`${attachment.fileName || attachment.prompt}-${index}`} onClick={() => onPreviewImage(attachment.mediaUrl || attachment.dataUrl, attachment.prompt || attachment.fileName || "Shared photo")} aria-label={`View ${attachment.prompt || attachment.fileName || "shared photo"}`} style={{ display: "block", width: "min(220px, 100%)", marginBottom: m.content ? 8 : 0, padding: 0, border: 0, borderRadius: 10, overflow: "hidden", background: "#000", cursor: "zoom-in" }}>
+                    <img src={attachment.mediaUrl || attachment.dataUrl} alt={attachment.prompt || attachment.fileName || "Shared photo"} style={{ display: "block", width: "100%", maxHeight: 240, objectFit: "cover" }} />
+                  </button>
               ))}
               <span style={{ fontFamily: "'Inter', sans-serif", fontSize: 13.5, color: m.role === "user" ? aiSentText : aiReceivedText, lineHeight: 1.55, whiteSpace: "pre-wrap", overflowWrap: "anywhere", wordBreak: "break-word" }}>
                 {m.content}
               </span>
+              <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 4 }}>
+                <button onClick={() => setActionMessage(m)} aria-label="More message actions" title="Message actions" style={{ display: "flex", padding: 3, border: 0, background: "none", color: m.role === "user" ? "rgba(255,255,255,0.72)" : t.textDim, cursor: "pointer" }}>
+                  <MoreVertical size={15} />
+                </button>
+              </div>
             </div>
           </div>
         ))}
@@ -6106,14 +6465,74 @@ function MartinAIScreen({ messages, loading, onSend, conversations, activeConver
 
       {historyOpen && (
         <MediaHistorySheet
-          messages={[...messages, ...generated.map((item) => ({
-            kind: item.kind === "video" ? "video" : "photo",
-            image: item.kind === "image" ? item.mediaUrl : undefined,
-            video: item.kind === "video" ? item.mediaUrl : undefined,
-            content: item.prompt,
-          }))]}
+          messages={messages}
+          savedMedia={savedMedia}
           onPreviewImage={onPreviewImage}
+          onSaveMedia={handleSaveAIMedia}
+          onDownloadMedia={handleDownloadAIMedia}
+          onRemoveSavedMedia={async (mediaId) => {
+            try {
+              await onRemoveSavedMedia(mediaId);
+              showToast("Removed from saved media");
+            } catch (error) {
+              showToast(error.message || "Saved media could not be removed.");
+            }
+          }}
           onClose={() => setHistoryOpen(false)}
+          t={t}
+        />
+      )}
+
+      {actionMessage && (
+        <MessageActionsSheet
+          message={actionMessage}
+          isMine={actionMessage.role === "user"}
+          onClose={() => setActionMessage(null)}
+          onCopy={handleCopyAIMessage}
+          onDelete={handleDeleteAIChoice}
+          onForward={() => setForwardingMessage(actionMessage)}
+          onSaveMedia={handleSaveAIMedia}
+          onDownloadMedia={handleDownloadAIMedia}
+          t={t}
+        />
+      )}
+
+      {forwardingMessage && (
+        <ForwardSheet
+          chats={allChats || []}
+          currentChatId={null}
+          onClose={() => setForwardingMessage(null)}
+          onPick={async (targetChatId) => {
+            try {
+              const forwarded = await onForwardMessage(forwardingMessage, targetChatId);
+              if (!forwarded) throw new Error("Message could not be forwarded.");
+              setForwardingMessage(null);
+              setActionMessage(null);
+              showToast("Message forwarded");
+            } catch (error) {
+              showToast(error.message || "Message could not be forwarded.");
+            }
+          }}
+          t={t}
+        />
+      )}
+
+      {clearConfirmOpen && (
+        <ConfirmModal
+          title="Clear this Martin AI chat?"
+          body="Messages will be hidden only in your account. Saved media remains available."
+          confirmLabel="Clear chat"
+          danger
+          onConfirm={async () => {
+            try {
+              await onClearChat();
+              setClearConfirmOpen(false);
+              showToast("Conversation cleared from your view");
+            } catch (error) {
+              showToast(error.message || "Conversation could not be cleared.");
+            }
+          }}
+          onCancel={() => setClearConfirmOpen(false)}
           t={t}
         />
       )}
@@ -6270,7 +6689,17 @@ function ToggleGroupScreen({ title, items, values, onToggle, onBack, t }) {
       <div style={{ background: t.surface, border: `1px solid ${t.surfaceBorder}`, borderRadius: 14, overflow: "hidden" }}>
         {items.map((it, i) => (
           <div key={it.key} style={{ borderBottom: i < items.length - 1 ? `1px solid ${t.divider}` : "none" }}>
-            <ToggleRow label={it.label} desc={it.desc} on={!!values[it.key]} onClick={() => onToggle(it.key)} t={t} />
+            {it.unavailable ? (
+              <div style={{ display: "flex", alignItems: "center", gap: 12, padding: 12 }}>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontFamily: "'Inter', sans-serif", fontSize: 13, fontWeight: 600, color: t.text }}>{it.label}</div>
+                  <div style={{ fontFamily: "'Inter', sans-serif", fontSize: 11.5, color: t.textDim, marginTop: 2 }}>{it.desc}</div>
+                </div>
+                <span style={{ flexShrink: 0, font: "600 10px Inter, sans-serif", color: t.textDim, padding: "4px 8px", borderRadius: 10, background: t.bg }}>Unavailable</span>
+              </div>
+            ) : (
+              <ToggleRow label={it.label} desc={it.desc} on={!!values[it.key]} onClick={() => onToggle(it.key)} t={t} />
+            )}
           </div>
         ))}
       </div>
@@ -7400,8 +7829,18 @@ function SettingsScreen({
   }
   if (subScreen === "help_center") return <InfoPage title="Help Center" onBack={() => setSubScreen(null)} t={t} paragraphs={["Search common questions about your account, messaging, privacy, and safety.", "Can't find what you need? Use Report a problem to reach the team directly."]} />;
   if (subScreen === "guidelines") return <InfoPage title="Community guidelines" onBack={() => setSubScreen(null)} t={t} paragraphs={["Be respectful. No harassment, hate speech, or targeted abuse.", "No spam, scams, or attempts to mislead other people.", "Keep sexual content, graphic violence, and illegal activity off the platform."]} />;
-  if (subScreen === "terms") return <InfoPage title="Terms of Service" onBack={() => setSubScreen(null)} t={t} paragraphs={["By using Converse you agree to use the platform responsibly and in line with the Community guidelines.", "This is a prototype build; production terms would be provided by Converse's legal team."]} />;
-  if (subScreen === "privacy_policy") return <InfoPage title="Privacy Policy" onBack={() => setSubScreen(null)} t={t} paragraphs={["Converse collects the information you provide (profile details, messages, posts) to operate the service.", "This prototype stores everything only in your current session — nothing is sent to a server or shared with third parties."]} />;
+  if (subScreen === "terms") return <InfoPage title="Terms of Service — draft" onBack={() => setSubScreen(null)} t={t} paragraphs={[
+    "These draft terms are not a final agreement and have not been reviewed for the laws that apply to Converse. The service must not be opened to the public until the operator publishes complete, legally reviewed terms identifying the service operator, applicable law, user rights, moderation and appeal process, and contact details.",
+    "Converse supports user accounts and user-submitted content. You are responsible for content you submit and must have the rights and permissions needed to share it. Do not use the service for unlawful activity, harassment, scams, or content that violates the Community Guidelines.",
+    "Some features send prompts or content to external providers when enabled, and optional AI, payment, streaming, and other provider features may be unavailable or incur charges. Their use is subject to the relevant provider's terms. No draft here promises uninterrupted service, a particular AI result, creator earnings, or availability of a provider-dependent feature.",
+  ]} />;
+  if (subScreen === "privacy_policy") return <InfoPage title="Privacy Notice — draft" onBack={() => setSubScreen(null)} t={t} paragraphs={[
+    "This is a factual draft, not a complete or legally reviewed privacy policy. Converse sends data to its server and stores account and service data; it does not store everything only in the current browser session. The operator must publish a complete privacy policy and contact details before inviting the public.",
+    "Depending on how you use Converse, stored data can include account identifiers and profile details, password hashes and session records, posts and media, likes and comments, follows, messages and attachments, Martin AI conversation history, settings, and creator or payment-related records. In production, application data uses the configured PostgreSQL service and uploaded media may use Supabase Storage. Development installations may use local SQLite.",
+    "Content visibility depends on the feature and your settings. Public profiles and posts may be visible to other users; private-account settings restrict some profile content. Direct and group messages are stored by the service and are not end-to-end encrypted. Do not submit sensitive information you would not want processed by the service.",
+    "When the corresponding feature is configured and used, prompts may be sent to Groq for Martin AI chat, to OpenAI or Cloudflare for image generation, and to Replicate for video generation. Google or Apple may process sign-in requests; Supabase and Upstash provide configured storage, database, or rate-limit services; LiveKit and Paystack may process live-streaming or payment operations. Those providers process data under their own terms and policies.",
+    "Account deletion removes account access and certain associated content, but some financial, payout, moderation, or audit records may be retained or anonymized as described in the service implementation. The operator must document retention periods, legal bases, applicable user rights, international transfers, and a working privacy contact before public launch. No complete retention schedule or jurisdiction-specific rights process is stated in this draft.",
+  ]} />;
   if (subScreen === "about") return <InfoPage title="About" onBack={() => setSubScreen(null)} t={t} paragraphs={["Converse — talk freely, connect deeply.", "This build is an interactive product prototype."]} />;
 
   if (subScreen === "notifications") {
@@ -7494,7 +7933,7 @@ function SettingsScreen({
         onToggle={(k) => updateAppSettings({ [k]: !appSettings[k] })}
         items={[
           { key: "reels_autoplay", label: "Autoplay", desc: "Automatically play videos as you scroll" },
-          { key: "reels_data_saver", label: "Data saver", desc: "Load videos in lower quality on mobile data" },
+          { key: "reels_data_saver", label: "Data saver", desc: "Turn off video autoplay and reduce photo upload sizes. Video playback quality still depends on the original upload." },
         ]}
       />
     );
@@ -7525,6 +7964,8 @@ function SettingsScreen({
         items={[
           { key: "private_account", label: "Private account", desc: "Only approved followers can see your posts" },
           { key: "show_activity_status", label: "Show activity status", desc: "Let others see when you were last active" },
+          { key: "profile_view_notifications", label: "Profile view notifications", desc: "Get an in-app notification when someone views your profile" },
+          { key: "chat_screenshot_notifications", label: "Chat screenshot alerts", desc: "Browsers do not report chat screenshots, so alerts cannot be provided in this app.", unavailable: true },
         ]}
       />
     );
@@ -7824,6 +8265,7 @@ function notifIcon(type) {
   if (type === "comment") return { Icon: MessageSquare, bg: "#3D7EFF" };
   if (type === "follow") return { Icon: UserPlus, bg: "#3FC7BE" };
   if (type === "mention") return { Icon: AtSign, bg: "#FFC93D" };
+  if (type === "profile_view") return { Icon: Eye, bg: "#8A7BFF" };
   return { Icon: Sparkles, bg: "#FF6A3D" };
 }
 
@@ -7884,12 +8326,18 @@ function NotifRow({ n, onRead, onOpenProfile, t }) {
   );
 }
 
-function AlertsScreen({ notifs, setNotifs, onOpenProfile, t }) {
+function AlertsScreen({ notifs, setNotifs, onOpenProfile, onMarkProfileViewsRead, t }) {
   const unreadCount = notifs.filter((n) => n.unread).length;
   const groups = ["New", "Earlier"];
 
-  const markRead = (id) => setNotifs((prev) => prev.map((n) => (n.id === id ? { ...n, unread: false } : n)));
-  const markAllRead = () => setNotifs((prev) => prev.map((n) => ({ ...n, unread: false })));
+  const markRead = (id) => {
+    setNotifs((prev) => prev.map((n) => (n.id === id ? { ...n, unread: false } : n)));
+    if (String(id).startsWith("profile-view-")) onMarkProfileViewsRead();
+  };
+  const markAllRead = () => {
+    setNotifs((prev) => prev.map((n) => ({ ...n, unread: false })));
+    if (notifs.some((notification) => notification.type === "profile_view" && notification.unread)) onMarkProfileViewsRead();
+  };
 
   return (
     <div>
@@ -7943,7 +8391,7 @@ const COVER_GRAD_OPTIONS = [
 /* ---------------------------------------------------------
    CREATE / EDIT POST
 --------------------------------------------------------- */
-function CameraCapture({ onClose, onCapture, t }) {
+function CameraCapture({ onClose, onCapture, dataSaver = false, t }) {
   const videoRef = useRef(null);
   const streamRef = useRef(null);
   const recorderRef = useRef(null);
@@ -7964,7 +8412,9 @@ function CameraCapture({ onClose, onCapture, t }) {
       try {
         if (!navigator.mediaDevices?.getUserMedia) throw new Error("Camera access is not available in this browser.");
         const stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: facingMode } },
+          video: dataSaver
+            ? { facingMode: { ideal: facingMode }, width: { ideal: 960 }, height: { ideal: 1280 } }
+            : { facingMode: { ideal: facingMode } },
           audio: true,
         });
         if (disposed) {
@@ -7985,7 +8435,7 @@ function CameraCapture({ onClose, onCapture, t }) {
       streamRef.current?.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
     };
-  }, [facingMode]);
+  }, [facingMode, dataSaver]);
 
   useEffect(() => {
     if (!recording) return undefined;
@@ -7999,18 +8449,13 @@ function CameraCapture({ onClose, onCapture, t }) {
   }, [recording]);
 
   const saveBlob = async (blob, isVideo) => {
-    if (blob.size > 5 * 1024 * 1024) {
-      setError("This capture is larger than 5 MB. Record a shorter clip or use the upload option.");
-      return;
-    }
     setSaving(true);
     try {
-      const reader = new FileReader();
-      const dataUrl = await new Promise((resolve, reject) => {
-        reader.onload = () => resolve(reader.result);
-        reader.onerror = () => reject(new Error("The camera capture could not be prepared."));
-        reader.readAsDataURL(blob);
-      });
+      const dataUrl = isVideo ? await readBlobAsDataUrl(blob) : await prepareImageUpload(blob, dataSaver);
+      const outputBytes = Math.floor((dataUrl.split(",")[1]?.length || 0) * 0.75);
+      if (outputBytes > 5 * 1024 * 1024) {
+        throw new Error("This capture is larger than 5 MB. Record a shorter clip or use the upload option.");
+      }
       onCapture({
         dataUrl,
         isVideo,
@@ -8034,13 +8479,14 @@ function CameraCapture({ onClose, onCapture, t }) {
       return;
     }
     const canvas = document.createElement("canvas");
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
+    const scale = dataSaver ? Math.min(1, 1600 / Math.max(video.videoWidth, video.videoHeight)) : 1;
+    canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+    canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
     canvas.getContext("2d")?.drawImage(video, 0, 0);
     canvas.toBlob((blob) => {
       if (!blob) setError("The photo could not be captured.");
       else saveBlob(blob, false);
-    }, "image/jpeg", 0.9);
+    }, "image/jpeg", dataSaver ? 0.72 : 0.9);
   };
 
   const toggleRecording = () => {
@@ -8059,7 +8505,11 @@ function CameraCapture({ onClose, onCapture, t }) {
     }
     try {
       chunksRef.current = [];
-      const recorder = new MediaRecorder(streamRef.current, { mimeType });
+      const recorder = new MediaRecorder(streamRef.current, {
+        mimeType,
+        videoBitsPerSecond: dataSaver ? 500_000 : 1_500_000,
+        audioBitsPerSecond: dataSaver ? 48_000 : 96_000,
+      });
       recorderRef.current = recorder;
       recorder.ondataavailable = (event) => {
         if (event.data.size) chunksRef.current.push(event.data);
@@ -8104,7 +8554,7 @@ function CameraCapture({ onClose, onCapture, t }) {
   );
 }
 
-function CreatePostModal({ editingPost, reelMode = false, onClose, onSubmit, initialMusic, availableSounds = [], t }) {
+function CreatePostModal({ editingPost, reelMode = false, onClose, onSubmit, initialMusic, availableSounds = [], dataSaver = false, t }) {
   const isEdit = !!editingPost;
   const [step, setStep] = useState(isEdit ? "details" : "media");
   const initialMedia = editingPost?.media?.length
@@ -8174,29 +8624,34 @@ function CreatePostModal({ editingPost, reelMode = false, onClose, onSubmit, ini
       const base64Length = item.dataUrl?.split(",")[1]?.length || 0;
       return total + Math.floor(base64Length * 0.75);
     }, 0);
-    const selectedBytes = files.reduce((total, file) => total + file.size, 0);
     const incomingVideo = files.some((file) => file.type.startsWith("video/"));
     if (reelMode && (files.some((file) => !file.type.startsWith("video/") && !file.type.startsWith("image/")) ||
-      existingBytes + selectedBytes > 3.5 * 1024 * 1024 ||
       (incomingVideo && (files.length !== 1 || mediaItems.length > 0)) ||
       (mediaItems.some((item) => item.isVideo) && files.length > 0) ||
       (files.length + mediaItems.length > 10))) {
-      setTemplateError("Choose one video, or up to ten photos for a template. The combined upload must be 3.5 MB or smaller.");
+      setTemplateError("Choose one video, or up to ten photos for a template.");
       return;
     }
     setTemplateError("");
     setTemplateProgress(0);
     setTemplateOutput(null);
-    let firstNewIndex = null;
-    for (const file of files) {
-      const isVideo = file.type.startsWith("video/");
-      const dataUrl = await readAsDataUrl(file);
-      setMediaItems((prev) => {
-        if (firstNewIndex === null) firstNewIndex = prev.length;
-        return [...prev, { dataUrl, isVideo, filter: "none" }];
-      });
+    try {
+      const prepared = await Promise.all(files.map(async (file) => ({
+        dataUrl: file.type.startsWith("image/") ? await prepareImageUpload(file, dataSaver) : await readAsDataUrl(file),
+        isVideo: file.type.startsWith("video/"),
+        filter: "none",
+      })));
+      const selectedBytes = prepared.reduce((total, item) => total + Math.floor((item.dataUrl.split(",")[1]?.length || 0) * 0.75), 0);
+      if (reelMode && existingBytes + selectedBytes > 3.5 * 1024 * 1024) {
+        setTemplateError("The combined upload must be 3.5 MB or smaller. Turn on Data saver to reduce photo sizes.");
+        return;
+      }
+      const firstNewIndex = mediaItems.length;
+      setMediaItems((previous) => [...previous, ...prepared]);
+      setActiveMediaIndex(firstNewIndex);
+    } catch (error) {
+      setTemplateError(error.message || "The selected media could not be prepared.");
     }
-    if (firstNewIndex !== null) setActiveMediaIndex(firstNewIndex);
   };
 
   const handleAudioFile = async (event) => {
@@ -8267,15 +8722,191 @@ function CreatePostModal({ editingPost, reelMode = false, onClose, onSubmit, ini
     setTemplateError("");
   };
 
-  const renderTemplate = async () => {
-    const images = mediaItems.filter((item) => !item.isVideo);
+  const renderVideoTemplate = async (template, sourceMedia) => {
     if (typeof MediaRecorder === "undefined" || !HTMLCanvasElement.prototype.captureStream) {
-      setTemplateError("Video template export is not supported by this browser. You can still publish the original photos.");
+      setTemplateError("Video template export is not supported by this browser.");
       return;
     }
+    if (typeof HTMLVideoElement.prototype.captureStream !== "function") {
+      setTemplateError("This browser cannot preserve the video's audio while rendering a template. Try Chrome or Edge.");
+      return;
+    }
+    setRenderingTemplate(true);
+    setTemplateError("");
+    setTemplateProgress(0);
+    let recorder = null;
+    let recordingStream = null;
+    let sourceStream = null;
+    let animationFrame = 0;
+    let video = null;
+    try {
+      const ratio = templateAspectRatio.split(":").map(Number);
+      const outputScale = 720 / Math.max(ratio[0], ratio[1]);
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(2, Math.round(ratio[0] * outputScale));
+      canvas.height = Math.max(2, Math.round(ratio[1] * outputScale));
+      const context = canvas.getContext("2d");
+      if (!context) throw new Error("This browser could not prepare the video canvas.");
+
+      video = document.createElement("video");
+      video.preload = "auto";
+      video.playsInline = true;
+      const metadataReady = new Promise((resolve, reject) => {
+        video.onloadedmetadata = resolve;
+        video.onerror = () => reject(new Error("The selected video could not be loaded. Try an MP4 or WebM video."));
+      });
+      video.src = sourceMedia.dataUrl;
+      await metadataReady;
+      if (!Number.isFinite(video.duration) || video.duration <= 0) {
+        throw new Error("The selected video has no readable duration.");
+      }
+      if (video.duration > 30) throw new Error("Video templates support clips up to 30 seconds. Trim the clip and try again.");
+      if (!video.videoWidth || !video.videoHeight) throw new Error("The selected video has no readable picture.");
+
+      sourceStream = video.captureStream();
+      const sourceAudioTracks = sourceStream.getAudioTracks();
+      recordingStream = canvas.captureStream(15);
+      sourceAudioTracks.forEach((track) => recordingStream.addTrack(track));
+      const mimeType = [
+        "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+        "video/mp4",
+        "video/webm;codecs=vp8,opus",
+        "video/webm;codecs=vp8",
+        "video/webm",
+      ].find((type) => MediaRecorder.isTypeSupported(type));
+      if (!mimeType) throw new Error("This browser has no supported video export format for template editing.");
+
+      const chunks = [];
+      recorder = new MediaRecorder(recordingStream, { mimeType, videoBitsPerSecond: dataSaver ? 350_000 : 700_000 });
+      const finished = new Promise((resolve, reject) => {
+        recorder.ondataavailable = (event) => { if (event.data.size) chunks.push(event.data); };
+        recorder.onerror = () => reject(new Error("The browser stopped while exporting the video."));
+        recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType }));
+      });
+      const durationMs = video.duration * 1000;
+      const startedAt = performance.now();
+      const title = templateTitle.trim() || template.name;
+      const filter = [template.filter, sourceMedia.filter].filter((value) => value && value !== "none").join(" ") || "none";
+      let lastProgress = -1;
+      let drawError = null;
+      const drawFrame = (now) => {
+        try {
+          const elapsed = Math.max(0, now - startedAt);
+          const progress = Math.min(1, elapsed / durationMs);
+          const sourceRatio = video.videoWidth / video.videoHeight;
+          const canvasRatio = canvas.width / canvas.height;
+          const fittedWidth = sourceRatio > canvasRatio ? canvas.width : canvas.height * sourceRatio;
+          const fittedHeight = sourceRatio > canvasRatio ? canvas.width / sourceRatio : canvas.height;
+          context.fillStyle = "#101014";
+          context.fillRect(0, 0, canvas.width, canvas.height);
+          context.save();
+          context.filter = filter;
+          context.drawImage(
+            video,
+            0,
+            0,
+            video.videoWidth,
+            video.videoHeight,
+            (canvas.width - fittedWidth) / 2,
+            (canvas.height - fittedHeight) / 2,
+            fittedWidth,
+            fittedHeight,
+          );
+          context.restore();
+          if (template.overlay) {
+            context.fillStyle = template.overlay;
+            context.fillRect(0, 0, canvas.width, canvas.height);
+          }
+          const gradient = context.createLinearGradient(0, canvas.height * 0.55, 0, canvas.height);
+          gradient.addColorStop(0, "rgba(0,0,0,0)");
+          gradient.addColorStop(1, "rgba(0,0,0,0.7)");
+          context.fillStyle = gradient;
+          context.fillRect(0, 0, canvas.width, canvas.height);
+          const position = templateTextPosition === "template" ? template.textPosition : templateTextPosition;
+          const titleY = position === "top" ? canvas.height * 0.16 : position === "middle" ? canvas.height * 0.52 : canvas.height * 0.84;
+          context.fillStyle = "#fff";
+          context.font = `700 ${Math.max(20, Math.round(canvas.width * 0.066))}px ${templateFont}`;
+          context.textAlign = "center";
+          context.textBaseline = "middle";
+          context.shadowColor = "rgba(0,0,0,0.6)";
+          context.shadowBlur = 8;
+          context.fillText(title.slice(0, 64), canvas.width / 2, titleY, canvas.width - 48);
+          if (templateCaption.trim()) {
+            context.font = `500 ${Math.max(13, Math.round(canvas.width * 0.033))}px ${templateFont}`;
+            context.fillText(templateCaption.trim().slice(0, 100), canvas.width / 2, Math.min(canvas.height - 36, titleY + canvas.height * 0.065), canvas.width - 54);
+          }
+          const currentProgress = Math.min(99, Math.floor(progress * 100));
+          if (currentProgress !== lastProgress) {
+            lastProgress = currentProgress;
+            setTemplateProgress(currentProgress);
+          }
+          if (elapsed < durationMs && !video.ended) animationFrame = requestAnimationFrame(drawFrame);
+          else if (recorder && recorder.state !== "inactive") recorder.stop();
+        } catch (error) {
+          drawError = error;
+          if (recorder && recorder.state !== "inactive") recorder.stop();
+        }
+      };
+
+      video.currentTime = 0;
+      video.onended = () => {
+        if (recorder && recorder.state !== "inactive") recorder.stop();
+      };
+      recorder.start(250);
+      await video.play();
+      animationFrame = requestAnimationFrame(drawFrame);
+      const blob = await finished;
+      if (drawError) throw drawError;
+      if (!blob.size) throw new Error("The video template export produced an empty file.");
+      if (blob.size > 3.5 * 1024 * 1024) throw new Error("The rendered video is over 3.5 MB. Choose a shorter clip and try again.");
+      const reader = new FileReader();
+      const dataUrl = await new Promise((resolve, reject) => {
+        reader.onload = () => typeof reader.result === "string" ? resolve(reader.result) : reject(new Error("The rendered video could not be prepared for upload."));
+        reader.onerror = () => reject(new Error("The rendered video could not be prepared for upload."));
+        reader.readAsDataURL(blob);
+      });
+      setTemplateOutput({
+        dataUrl,
+        isVideo: true,
+        filter: "none",
+        templateId: template.id,
+        templateName: template.name,
+      });
+      setTemplateProgress(100);
+    } catch (error) {
+      setTemplateError(error.message || "Video template export failed.");
+    } finally {
+      cancelAnimationFrame(animationFrame);
+      if (recorder && recorder.state !== "inactive") recorder.stop();
+      recordingStream?.getTracks().forEach((track) => track.stop());
+      sourceStream?.getTracks().forEach((track) => track.stop());
+      if (video) {
+        video.pause();
+        video.removeAttribute("src");
+        video.load();
+      }
+      setRenderingTemplate(false);
+    }
+  };
+
+  const renderTemplate = async () => {
     const template = VIDEO_TEMPLATES.find((item) => item.id === templateId);
     if (!template || !template.available) {
       setTemplateError("Choose an available template first.");
+      return;
+    }
+    const sourceVideos = mediaItems.filter((item) => item.isVideo);
+    if (sourceVideos.length) {
+      if (mediaItems.length !== 1) {
+        setTemplateError("Choose one video clip by itself to render a video template.");
+        return;
+      }
+      await renderVideoTemplate(template, sourceVideos[0]);
+      return;
+    }
+    const images = mediaItems.filter((item) => !item.isVideo);
+    if (typeof MediaRecorder === "undefined" || !HTMLCanvasElement.prototype.captureStream) {
+      setTemplateError("Video template export is not supported by this browser. You can still publish the original photos.");
       return;
     }
     if (images.length < template.minimumPhotos || images.length > template.maximumPhotos) {
@@ -8365,7 +8996,7 @@ function CreatePostModal({ editingPost, reelMode = false, onClose, onSubmit, ini
       if (!mimeType) throw new Error("No supported video export format is available in this browser.");
       const chunks = [];
       const durationMs = frameCanvases.length * template.secondsPerPhoto * 1000;
-      recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 1_000_000 });
+      recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: dataSaver ? 450_000 : 1_000_000 });
       const finished = new Promise((resolve, reject) => {
         recorder.ondataavailable = (event) => { if (event.data.size) chunks.push(event.data); };
         recorder.onerror = () => reject(new Error("The browser stopped while exporting the video."));
@@ -8619,7 +9250,7 @@ function CreatePostModal({ editingPost, reelMode = false, onClose, onSubmit, ini
 
   return (
     <div style={{ position: "absolute", inset: 0, zIndex: 90, display: "flex", flexDirection: "column", background: t.bg, backgroundImage: t.bgGradient }}>
-      {cameraOpen && <CameraCapture t={t} onClose={() => setCameraOpen(false)} onCapture={(item) => {
+      {cameraOpen && <CameraCapture t={t} dataSaver={dataSaver} onClose={() => setCameraOpen(false)} onCapture={(item) => {
         const currentMediaBytes = mediaItems.reduce((total, media) => total + Math.floor(((media.dataUrl?.split(",")[1]?.length) || 0) * 0.75), 0);
         const capturedBytes = Math.floor(((item.dataUrl.split(",")[1]?.length) || 0) * 0.75);
         if (reelMode && (currentMediaBytes + capturedBytes > 3.5 * 1024 * 1024 || mediaItems.length >= 10 ||
@@ -8705,7 +9336,7 @@ function CreatePostModal({ editingPost, reelMode = false, onClose, onSubmit, ini
               <>
                 <div style={{ width: "100%", aspectRatio: templateOutput ? templateAspectRatio.replace(":", " / ") : "4 / 5", borderRadius: 18, overflow: "hidden", position: "relative", background: (templateOutput || activeMedia)?.isVideo ? "#000" : "transparent" }}>
                   {(templateOutput || activeMedia)?.isVideo ? (
-                    <video key={(templateOutput || activeMedia).dataUrl} src={(templateOutput || activeMedia).dataUrl} controls playsInline style={{ width: "100%", height: "100%", objectFit: templateOutput ? "contain" : "cover", filter: (templateOutput || activeMedia).filter || "none" }} />
+                    <video key={(templateOutput || activeMedia).dataUrl} src={(templateOutput || activeMedia).dataUrl} controls playsInline style={{ width: "100%", height: "100%", objectFit: "contain", background: "#000", filter: (templateOutput || activeMedia).filter || "none" }} />
                   ) : (
                     <img src={activeMedia?.dataUrl} alt="" style={{ width: "100%", height: "100%", objectFit: "cover", filter: activeMedia?.filter || "none" }} />
                   )}
@@ -8823,11 +9454,11 @@ function CreatePostModal({ editingPost, reelMode = false, onClose, onSubmit, ini
                       {mediaItems.length > 0 ? ` · ${mediaItems.length} selected` : ""}
                     </div>
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 9 }}>
-                      <span style={{ color: t.textDim, font: "10px Inter, sans-serif" }}>{music?.title ? `♫ ${music.title}` : "No music selected"}</span>
-                      <button type="button" onClick={() => { setPickerOpen("music"); setStep("details"); }} style={{ padding: "6px 9px", borderRadius: 10, border: `1px solid ${t.surfaceBorder}`, background: "transparent", color: t.accent, font: "600 10px Inter, sans-serif", cursor: "pointer" }}>Choose licensed music</button>
+                      <span style={{ color: t.textDim, font: "10px Inter, sans-serif" }}>{mediaItems.some((item) => item.isVideo) ? "Original clip audio preserved" : music?.title ? `♫ ${music.title}` : "No music selected"}</span>
+                      <button type="button" disabled={mediaItems.some((item) => item.isVideo)} onClick={() => { setPickerOpen("music"); setStep("details"); }} style={{ padding: "6px 9px", borderRadius: 10, border: `1px solid ${t.surfaceBorder}`, background: "transparent", color: t.accent, font: "600 10px Inter, sans-serif", cursor: mediaItems.some((item) => item.isVideo) ? "default" : "pointer", opacity: mediaItems.some((item) => item.isVideo) ? 0.55 : 1 }}>{mediaItems.some((item) => item.isVideo) ? "Music unavailable" : "Choose licensed music"}</button>
                     </div>
-                    {mediaItems.some((item) => item.isVideo) && <div style={{ marginTop: 8, color: "#f0b35d", font: "10px Inter, sans-serif" }}>Templates render still photos only. Video-clip editing is not available yet.</div>}
-                    <button disabled={renderingTemplate || mediaItems.length === 0 || mediaItems.some((item) => item.isVideo)} onClick={renderTemplate} style={{ width: "100%", marginTop: 9, padding: 10, border: 0, borderRadius: 10, background: t.accent, color: "#fff", font: "700 11px Inter, sans-serif", cursor: renderingTemplate || mediaItems.length === 0 || mediaItems.some((item) => item.isVideo) ? "default" : "pointer", opacity: mediaItems.length === 0 || mediaItems.some((item) => item.isVideo) ? 0.55 : 1 }}>
+                    {mediaItems.some((item) => item.isVideo) && <div style={{ marginTop: 8, color: t.textDim, font: "10px Inter, sans-serif" }}>Video templates retain the original clip audio when available. Added music can be mixed into photo slideshows.</div>}
+                    <button disabled={renderingTemplate || mediaItems.length === 0} onClick={renderTemplate} style={{ width: "100%", marginTop: 9, padding: 10, border: 0, borderRadius: 10, background: t.accent, color: "#fff", font: "700 11px Inter, sans-serif", cursor: renderingTemplate || mediaItems.length === 0 ? "default" : "pointer", opacity: mediaItems.length === 0 ? 0.55 : 1 }}>
                       {renderingTemplate ? `Rendering preview · ${templateProgress}%` : templateProgress === 100 ? "Preview rendered · originals preserved" : "Render and preview video"}
                     </button>
                     <div style={{ display: "grid", gridTemplateColumns: hasSavedTemplateDraft ? "1fr 1fr" : "1fr", gap: 7, marginTop: 7 }}>
@@ -9627,7 +10258,7 @@ function ProfileScreen({ profile, posts, onNewPost, onEditPost, onDeletePost, on
                   overflow: "hidden",
                 }}
               >
-                {p.video && <video src={p.video} style={{ width: "100%", height: "100%", objectFit: "cover" }} />}
+                {p.video && <video src={p.video} style={{ width: "100%", height: "100%", objectFit: "contain", background: "#000" }} />}
                 {p.video && <Play size={14} color="rgba(255,255,255,0.9)" fill="rgba(255,255,255,0.9)" style={{ position: "absolute", top: 6, left: 6 }} />}
                 <div style={{ position: "absolute", top: 6, right: 6, width: 20, height: 20, borderRadius: "50%", background: "rgba(0,0,0,0.45)", display: "flex", alignItems: "center", justifyContent: "center" }}>
                   <Eye size={11} color="#fff" />
@@ -10733,6 +11364,7 @@ export default function ConverseApp() {
   const [authSession, setAuthSession] = useState(null); // Session metadata; the credential stays in an HttpOnly cookie.
   const [active, setActive] = useState("home");
   const [chats, setChats] = useState([]);
+  const [savedMedia, setSavedMedia] = useState([]);
   const [posts, setPosts] = useState([]);
   const [sponsoredPosts, setSponsoredPosts] = useState([]);
   const [profilePosts, setProfilePosts] = useState([]);
@@ -10744,6 +11376,10 @@ export default function ConverseApp() {
   const [aiMessages, setAiMessages] = useState([]);
   const [aiConversations, setAiConversations] = useState([]);
   const [activeAiConversationId, setActiveAiConversationId] = useState(null);
+  const activeAiConversationIdRef = useRef(null);
+  useEffect(() => {
+    activeAiConversationIdRef.current = activeAiConversationId;
+  }, [activeAiConversationId]);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiMood, setAiMood] = useState(MARTIN_INITIAL_MOOD); // { anger, warmth, abuse }
   const aiLastProvokedRef = useRef(0);
@@ -10779,16 +11415,30 @@ export default function ConverseApp() {
     story_replies: true, story_sharing: true, story_save: false,
     reels_autoplay: true, reels_data_saver: false,
     content_sensitive: false, content_reduce_similar: true,
-    private_account: false, show_activity_status: true,
+    private_account: false, show_activity_status: true, profile_view_notifications: false,
     ads_personalized: true, ads_partner_data: false,
     personalize_recommendations: true, personalize_search: true,
     location_services: false, location_tag_posts: true,
     creator_analytics: true, creator_monetization: false, creator_business_profile: false,
     chatTheme: "default", sentBubbleColor: "#3d7eff", receivedBubbleColor: "#30323c", bubbleShape: "soft",
   });
+  const [networkDataSaver, setNetworkDataSaver] = useState(() => Boolean(navigator.connection?.saveData));
+  useEffect(() => {
+    const connection = navigator.connection;
+    if (!connection) return undefined;
+    const update = () => setNetworkDataSaver(Boolean(connection.saveData));
+    connection.addEventListener?.("change", update);
+    update();
+    return () => connection.removeEventListener?.("change", update);
+  }, []);
+  const dataSaverEnabled = Boolean(appSettings.reels_data_saver || networkDataSaver);
+  const autoplayEnabled = Boolean(appSettings.reels_autoplay && !dataSaverEnabled);
   const updateAppSettings = (patch) => {
     const updated = { ...appSettings, ...patch };
     setAppSettings(updated);
+    if (patch.profile_view_notifications === false) {
+      setNotifs((previous) => previous.filter((notification) => notification.type !== "profile_view"));
+    }
     if (authSession?.user?.id) {
       apiRequest("/api/users/me/preferences", {
         method: "PUT",
@@ -10798,6 +11448,16 @@ export default function ConverseApp() {
   };
   const [twoFA, setTwoFA] = useState(false);
   const [notifs, setNotifs] = useState(NOTIFS_INITIAL);
+  const markProfileViewsRead = async () => {
+    try {
+      await apiRequest("/api/users/me/profile-views/read", { method: "POST" });
+      setNotifs((previous) => previous.map((notification) => notification.type === "profile_view"
+        ? { ...notification, unread: false }
+        : notification));
+    } catch (error) {
+      setBackendError(error.message);
+    }
+  };
   const [liveViewing, setLiveViewing] = useState(null);
   const [goingLive, setGoingLive] = useState(false);
   const [myStories, setMyStories] = useState([]); // array of { id, image } — supports multiple posts
@@ -10949,6 +11609,18 @@ export default function ConverseApp() {
 
   useEffect(() => {
     if (!authSession?.user?.id) {
+      setSavedMedia([]);
+      return undefined;
+    }
+    let cancelled = false;
+    apiRequest("/api/saved-media")
+      .then(({ items }) => { if (!cancelled) setSavedMedia(items || []); })
+      .catch((error) => { if (!cancelled) setBackendError(error.message); });
+    return () => { cancelled = true; };
+  }, [authSession?.user?.id]);
+
+  useEffect(() => {
+    if (!authSession?.user?.id) {
       setSponsoredPosts([]);
       return undefined;
     }
@@ -10990,6 +11662,7 @@ export default function ConverseApp() {
       setAppSettings((previous) => ({ ...previous, ...preferenceData.preferences }));
       setAiConversations(conversations);
       setActiveAiConversationId(current.id);
+      activeAiConversationIdRef.current = current.id;
       setAiMessages(messages.map((message) => ({
         id: message.id,
         role: message.role,
@@ -11001,6 +11674,42 @@ export default function ConverseApp() {
     });
     return () => { cancelled = true; };
   }, [authSession?.user?.id]);
+
+  useEffect(() => {
+    if (!authSession?.user?.id || !appSettings.profile_view_notifications) return undefined;
+    let cancelled = false;
+    const loadProfileViews = async () => {
+      try {
+        const { views } = await apiRequest("/api/users/me/profile-views");
+        if (cancelled) return;
+        const profileNotifications = (views || []).map((view) => ({
+          id: `profile-view-${view.id}`,
+          type: "profile_view",
+          name: view.username,
+          initials: view.username.slice(0, 2).toUpperCase(),
+          grad: view.avatarGradient,
+          text: "viewed your profile",
+          time: relativeTime(view.viewedAt),
+          unread: !view.readAt,
+          group: Date.now() - view.viewedAt < 86_400_000 ? "New" : "Earlier",
+        }));
+        setNotifs((previous) => [
+          ...previous.filter((notification) => notification.type !== "profile_view"),
+          ...profileNotifications,
+        ]);
+      } catch (error) {
+        if (!cancelled) setBackendError(error.message);
+      }
+    };
+    loadProfileViews();
+    const timer = window.setInterval(loadProfileViews, 30_000);
+    window.addEventListener("focus", loadProfileViews);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", loadProfileViews);
+    };
+  }, [authSession?.user?.id, appSettings.profile_view_notifications]);
 
   // Make sure the page scales to the device and can draw under the notch / home bar.
   useEffect(() => {
@@ -11022,6 +11731,7 @@ export default function ConverseApp() {
     });
     setAiConversations((previous) => [conversation, ...previous]);
     setActiveAiConversationId(conversation.id);
+    activeAiConversationIdRef.current = conversation.id;
     setAiMessages([]);
     return conversation.id;
   };
@@ -11031,6 +11741,7 @@ export default function ConverseApp() {
     try {
       const { messages } = await apiRequest(`/api/ai/conversations/${conversationId}/messages`);
       setActiveAiConversationId(conversationId);
+      activeAiConversationIdRef.current = conversationId;
       setAiMessages(messages.map((message) => ({
         id: message.id,
         role: message.role,
@@ -11040,6 +11751,30 @@ export default function ConverseApp() {
     } catch (error) {
       setBackendError(error.message);
     }
+  };
+
+  const saveGeneratedMedia = async ({ conversationId, prompt, kind, mediaUrl }) => {
+    const targetConversationId = conversationId || await createAIConversation();
+    const content = `Generated ${kind}: ${prompt}`;
+    const { message, title } = await apiRequest(`/api/ai/conversations/${targetConversationId}/messages`, {
+      method: "POST",
+      body: JSON.stringify({
+        role: "assistant",
+        content,
+        attachments: [{ generated: true, kind, prompt, mediaUrl }],
+      }),
+    });
+    if (activeAiConversationIdRef.current === targetConversationId) {
+      setAiMessages((previous) => [...previous, {
+        id: message.id,
+        role: "assistant",
+        content: message.content,
+        attachments: message.attachments || [],
+      }]);
+    }
+    setAiConversations((previous) => previous.map((conversation) => conversation.id === targetConversationId
+      ? { ...conversation, title, lastMessage: content, updatedAt: message.createdAt }
+      : conversation));
   };
 
   const renameAIConversation = async () => {
@@ -11067,10 +11802,12 @@ export default function ConverseApp() {
       const remaining = aiConversations.filter((item) => item.id !== activeAiConversationId);
       setAiConversations(remaining);
       setActiveAiConversationId(null);
+      activeAiConversationIdRef.current = null;
       setAiMessages([]);
       if (remaining.length) {
         const { messages } = await apiRequest(`/api/ai/conversations/${remaining[0].id}/messages`);
         setActiveAiConversationId(remaining[0].id);
+        activeAiConversationIdRef.current = remaining[0].id;
         setAiMessages(messages.map((message) => ({ id: message.id, role: message.role, content: message.content, attachments: message.attachments || [] })));
       } else {
         await createAIConversation();
@@ -11108,24 +11845,14 @@ export default function ConverseApp() {
         method: "POST",
         body: JSON.stringify({ role: "user", content: messageContent, attachments }),
       });
-      if (attachments.length) {
-        const reply = value
-          ? "I saved your photo with your message. Image understanding is not available in this version yet, so I can't inspect its contents."
-          : "Photo saved to this conversation. Image understanding is not available in this version yet.";
-        const { message, title } = await apiRequest(`/api/ai/conversations/${conversationId}/messages`, {
-          method: "POST",
-          body: JSON.stringify({ role: "assistant", content: reply }),
-        });
-        setAiMessages((previous) => [...previous, { id: message.id, role: "assistant", content: reply }]);
-        setAiConversations((previous) => previous.map((conversation) => conversation.id === conversationId
-          ? { ...conversation, title, lastMessage: reply, updatedAt: message.createdAt }
-          : conversation));
-        return;
-      }
       const firstName = (authSession?.name || "").split(/[\s@.]/)[0];
+      const visionImage = attachments[0]?.dataUrl
+        ? await prepareMartinVisionImage(attachments[0].dataUrl)
+        : undefined;
       const { text: reply, mood: reported } = await callMartinAI(
         nextMessages.map((m) => ({ role: m.role, content: m.content })),
-        { mood: feeling, moodId: startMood, tone, userName: firstName && firstName.length < 20 ? firstName : "" }
+        { mood: feeling, moodId: startMood, tone, userName: firstName && firstName.length < 20 ? firstName : "" },
+        visionImage,
       );
       // Martin judged the tone too, so insults are caught even when no keyword matched.
       const settled = reconcileMartinMood(feeling, tone, reported);
@@ -11177,8 +11904,10 @@ export default function ConverseApp() {
         return target ? [{ ...target, messages: [...target.messages, normalized] }, ...previous.filter((item) => item.id !== chatId)] : previous;
       });
       setBackendError("");
+      return true;
     } catch (error) {
       setBackendError(error.message);
+      return false;
     }
   };
 
@@ -11273,20 +12002,88 @@ export default function ConverseApp() {
   };
 
   const handleDeleteMessage = async (chatId, msgId, scope) => {
-    try {
-      await apiRequest(`/api/conversations/${chatId}/messages/${msgId}?scope=${encodeURIComponent(scope)}`, { method: "DELETE" });
-      setChats((previous) => previous.map((chat) => chat.id !== chatId ? chat : {
-        ...chat,
-        messages: chat.messages.filter((item) => item.id !== msgId),
-      }));
-    } catch (error) {
-      setBackendError(error.message);
-    }
+    const chat = chats.find((item) => item.id === chatId);
+    if (!chat) throw new Error("Conversation not found.");
+    await apiRequest(chat.isGroup
+      ? `/api/groups/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(msgId)}?scope=${encodeURIComponent(scope)}`
+      : `/api/conversations/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(msgId)}?scope=${encodeURIComponent(scope)}`, { method: "DELETE" });
+    setChats((previous) => previous.map((item) => item.id !== chatId ? item : {
+      ...item,
+      messages: item.messages.filter((message) => message.id !== msgId),
+    }));
+  };
+
+  const handleClearChat = async (chatId) => {
+    const chat = chats.find((item) => item.id === chatId);
+    if (!chat) throw new Error("Conversation not found.");
+    await apiRequest(chat.isGroup
+      ? `/api/groups/${encodeURIComponent(chatId)}/messages`
+      : `/api/conversations/${encodeURIComponent(chatId)}/messages`, { method: "DELETE" });
+  };
+
+  const handleDeleteAIMessage = async (messageId, scope) => {
+    if (!activeAiConversationId) throw new Error("Martin AI conversation not found.");
+    await apiRequest(`/api/ai/conversations/${encodeURIComponent(activeAiConversationId)}/messages/${encodeURIComponent(messageId)}?scope=${encodeURIComponent(scope)}`, { method: "DELETE" });
+    setAiMessages((previous) => previous.filter((message) => message.id !== messageId));
+  };
+
+  const handleClearAIConversation = async () => {
+    if (!activeAiConversationId) throw new Error("Martin AI conversation not found.");
+    await apiRequest(`/api/ai/conversations/${encodeURIComponent(activeAiConversationId)}/messages`, { method: "DELETE" });
+    setAiMessages([]);
+  };
+
+  const handleSaveMedia = async (kind, url, label) => {
+    const dataUrl = await readMediaAsDataUrl(url);
+    const { item } = await apiRequest("/api/saved-media", {
+      method: "POST",
+      body: JSON.stringify({ kind, dataUrl, label }),
+    });
+    setSavedMedia((previous) => [item, ...previous.filter((saved) => saved.id !== item.id)]);
+    return item;
+  };
+
+  const handleDownloadMedia = (url, label) => downloadMediaToDevice(url, label);
+
+  const handleRemoveSavedMedia = async (mediaId) => {
+    await apiRequest(`/api/saved-media/${encodeURIComponent(mediaId)}`, { method: "DELETE" });
+    setSavedMedia((previous) => previous.filter((item) => item.id !== mediaId));
   };
 
   const handleForwardMessage = (message, targetChatId) => {
-    const { id, from, time, status, ...content } = message;
-    handleSend(targetChatId, { ...content, forwarded: true, text: content.text || "Forwarded message" });
+    const media = messageActionMedia(message);
+    const content = { text: message.text || message.content || "Forwarded message", forwarded: true };
+    if (media?.kind === "image") Object.assign(content, { kind: "photo", image: media.url, fileName: media.label });
+    else if (media?.kind === "video") Object.assign(content, { kind: "video", video: media.url, fileName: media.label });
+    else if (media?.kind === "file") Object.assign(content, { kind: "file", fileUrl: media.url, fileName: media.label });
+    return handleSend(targetChatId, content);
+  };
+
+  const handleForwardToAI = async (message) => {
+    try {
+      const conversationId = activeAiConversationIdRef.current || await createAIConversation();
+      const media = messageActionMedia(message);
+      const attachments = [];
+      let content = `Forwarded from chat: ${message.text || message.content || media?.label || "Message"}`;
+      if (media?.kind === "image") {
+        const dataUrl = await readMediaAsDataUrl(media.url);
+        if (dataUrl.length <= 5 * 1024 * 1024) attachments.push({ dataUrl, fileName: media.label });
+        else content += `\nPhoto link: ${media.url}`;
+      } else if (media) {
+        content += `\n${media.kind === "video" ? "Video" : "File"} link: ${media.url}`;
+      }
+      const { message: saved } = await apiRequest(`/api/ai/conversations/${encodeURIComponent(conversationId)}/messages`, {
+        method: "POST",
+        body: JSON.stringify({ role: "user", content, attachments }),
+      });
+      if (activeAiConversationIdRef.current === conversationId) {
+        setAiMessages((previous) => [...previous, { id: saved.id, role: "user", content, attachments: saved.attachments || [] }]);
+      }
+      return true;
+    } catch (error) {
+      setBackendError(error.message);
+      return false;
+    }
   };
 
   const handlePollVote = (chatId, msgId, optionIndex) => {
@@ -11651,6 +12448,7 @@ export default function ConverseApp() {
     setActiveAiConversationId(null);
     setAiMood(MARTIN_INITIAL_MOOD);
     setProfilePosts([]);
+    setNotifs((previous) => previous.filter((notification) => notification.type !== "profile_view"));
     setImagePreview(null);
     setAuthSession(null);
     setPhase("login");
@@ -11694,11 +12492,11 @@ export default function ConverseApp() {
   };
 
   const screenContent = {
-    home: <HomeScreen t={t} posts={feedPosts} onOpenProfile={openProfile} myUsername={profile.username} myAvatarGrad={profile.avatarGrad} myAvatarImage={profile.avatarImage} onEditPost={(id) => setComposerTarget(id)} onDeletePost={handleDeletePost} onToggleLike={handleToggleLike} onToggleSave={(id, enabled) => handlePostInteraction(id, "bookmarks", enabled)} onToggleRepost={(id, enabled) => handlePostInteraction(id, "reposts", enabled)} onLoadComments={handleLoadComments} onAddComment={handleAddComment} onDeleteComment={handleDeleteComment} onOpenVideoFeed={handleOpenVideoFeed} onUseSound={handleUseSound} />,
+    home: <HomeScreen t={t} posts={feedPosts} onOpenProfile={openProfile} myUsername={profile.username} myAvatarGrad={profile.avatarGrad} myAvatarImage={profile.avatarImage} onEditPost={(id) => setComposerTarget(id)} onDeletePost={handleDeletePost} onToggleLike={handleToggleLike} onToggleSave={(id, enabled) => handlePostInteraction(id, "bookmarks", enabled)} onToggleRepost={(id, enabled) => handlePostInteraction(id, "reposts", enabled)} onLoadComments={handleLoadComments} onAddComment={handleAddComment} onDeleteComment={handleDeleteComment} onOpenVideoFeed={handleOpenVideoFeed} onUseSound={handleUseSound} dataSaver={dataSaverEnabled} />,
     search: <SearchScreen t={t} onOpenProfile={openProfile} onOpenGroup={openGroupFromSearch} onToggleFollow={handleToggleFollow} />,
-    ai: <MartinAIScreen messages={aiMessages} loading={aiLoading} onSend={sendToAI} conversations={aiConversations} activeConversationId={activeAiConversationId} onSelectConversation={selectAIConversation} onNewConversation={createAIConversation} onRenameConversation={renameAIConversation} onDeleteConversation={deleteAIConversation} onPreviewImage={(image, title) => setImagePreview({ image, title })} appearance={appSettings} moodId={martinMoodId(aiMood)} t={t} />,
-    chats: <ChatListScreen chats={chats} onOpen={setOpenChatId} onCreate={handleCreateChat} onCreateGroup={handleCreateGroup} stories={myStories} storyActions={{ onGoLive: () => setGoingLive(true), onOpenLive: setLiveViewing, onOpenStory: handleOpenStory, onAddStory: handleAddStory, onViewMyStory: handleViewMyStory }} t={t} />,
-    notifs: <AlertsScreen notifs={notifs} setNotifs={setNotifs} onOpenProfile={openProfile} t={t} />,
+    ai: <MartinAIScreen messages={aiMessages} loading={aiLoading} onSend={sendToAI} onSaveGenerated={saveGeneratedMedia} conversations={aiConversations} activeConversationId={activeAiConversationId} allChats={chats} savedMedia={savedMedia} dataSaver={dataSaverEnabled} onClearChat={handleClearAIConversation} onDeleteMessage={handleDeleteAIMessage} onForwardMessage={handleForwardMessage} onSaveMedia={handleSaveMedia} onDownloadMedia={handleDownloadMedia} onRemoveSavedMedia={handleRemoveSavedMedia} onSelectConversation={selectAIConversation} onNewConversation={createAIConversation} onRenameConversation={renameAIConversation} onDeleteConversation={deleteAIConversation} onPreviewImage={(image, title) => setImagePreview({ image, title })} appearance={appSettings} moodId={martinMoodId(aiMood)} t={t} />,
+    chats: <ChatListScreen chats={chats} onOpen={setOpenChatId} onCreate={handleCreateChat} onCreateGroup={handleCreateGroup} stories={myStories} storyActions={{ onGoLive: () => setGoingLive(true), onOpenLive: setLiveViewing, onOpenStory: handleOpenStory, onAddStory: handleAddStory, onViewMyStory: handleViewMyStory, dataSaver: dataSaverEnabled }} t={t} />,
+    notifs: <AlertsScreen notifs={notifs} setNotifs={setNotifs} onOpenProfile={openProfile} onMarkProfileViewsRead={markProfileViewsRead} t={t} />,
     profile: <ProfileScreen profile={profile} posts={profilePosts} onNewPost={() => setComposerTarget("new")} onEditPost={(id) => setComposerTarget(id)} onDeletePost={handleDeletePost} onSaveProfile={handleSaveProfile} onLoadConnections={handleLoadConnections} onOpenProfile={openProfile} onRegisterPasskey={handleRegisterPasskey} onOpenSettings={() => setSettingsOpen(true)} onPreviewImage={(image, title) => setImagePreview({ image, title })} t={t} />,
     creator: <CreatorStudio t={t} onGoLive={() => setGoingLive(true)} onWatchLive={setLiveViewing} onBack={() => setActive("profile")} />,
   };
@@ -11783,15 +12581,22 @@ export default function ConverseApp() {
                 chat={openChat}
                 allChats={chats}
                 appearance={appSettings}
+                savedMedia={savedMedia}
+                dataSaver={dataSaverEnabled}
                 onBack={() => setOpenChatId(null)}
                 onSend={handleSend}
                 onVotePoll={handlePollVote}
                 onOpenProfile={openProfile}
                 onUpdateChat={handleUpdateChat}
                 onUpdateAppearance={updateAppSettings}
+                onClearChat={handleClearChat}
                 onEditMessage={handleEditMessage}
                 onDeleteMessage={handleDeleteMessage}
                 onForwardMessage={handleForwardMessage}
+                onForwardToAI={handleForwardToAI}
+                onSaveMedia={handleSaveMedia}
+                onDownloadMedia={handleDownloadMedia}
+                onRemoveSavedMedia={handleRemoveSavedMedia}
                 onPreviewImage={(image, title) => setImagePreview({ image, title })}
                 t={t}
               />
@@ -11830,6 +12635,8 @@ export default function ConverseApp() {
                 onCompleteView={handleCompleteVideoView}
                 onStartPromotedView={handleStartPromotedVideoView}
                 onCompletePromotedView={handleCompletePromotedVideoView}
+                autoplay={autoplayEnabled}
+                dataSaver={dataSaverEnabled}
                 t={t}
               />
             )}
@@ -11846,6 +12653,7 @@ export default function ConverseApp() {
                 onSubmit={(payload) => (composerTarget !== "new" && composerTarget !== "reel" ? handleUpdatePost(composerTarget, payload) : handleCreatePost(payload))}
                 initialMusic={composerMusic}
                 availableSounds={posts}
+                dataSaver={dataSaverEnabled}
                 t={t}
               />
             )}

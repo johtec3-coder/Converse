@@ -8,6 +8,8 @@ services:
     startCommand: npm start
     healthCheckPath: /api/health
     envVars:
+      - key: NODE_VERSION
+        value: "22"
       - key: NODE_ENV
         value: production
       - key: PUBLIC_ORIGIN
@@ -32,4 +34,18 @@ services:
       - key: UPSTASH_REDIS_REST_URL
         sync: false
       - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: CLOUDFLARE_ACCOUNT_ID
+        sync: false
+      - key: CLOUDFLARE_API_TOKEN
+        sync: false
+      - key: CLOUDFLARE_VISION_MODEL
+        value: "@cf/llava-hf/llava-1.5-7b-hf"
+      - key: REPLICATE_API_TOKEN
+        sync: false
+      - key: REPLICATE_VIDEO_MODEL
         sync: false

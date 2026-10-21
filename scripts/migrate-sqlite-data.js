@@ -109,7 +109,7 @@ export async function migrateSqliteData({
   }
 
   const tables = migrationTableOrder(schemaSql ?? await readSchema());
-  if (tables.length !== 54) throw new Error(`Expected 54 application tables in the schema; found ${tables.length}.`);
+  if (tables.length !== 57) throw new Error(`Expected 57 application tables in the schema; found ${tables.length}.`);
 
   const { directory, snapshotPath } = await sqliteSnapshot(sourcePath);
   let source;

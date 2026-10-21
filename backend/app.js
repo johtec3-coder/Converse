@@ -248,6 +248,52 @@ async function resolveMedia(db, value) {
   return db.mediaStorage ? db.mediaStorage.resolve(value) : value;
 }
 
+async function downloadGeneratedVideo(mediaUrl) {
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(mediaUrl);
+  } catch {
+    fail(400, "Generated video URL is invalid.");
+  }
+  if (parsedUrl.protocol !== "https:" || parsedUrl.username || parsedUrl.password || parsedUrl.port ||
+    !(parsedUrl.hostname === "replicate.delivery" || parsedUrl.hostname.endsWith(".replicate.delivery"))) {
+    fail(400, "Generated videos must come from the configured Replicate provider.");
+  }
+
+  let response;
+  try {
+    response = await fetch(parsedUrl, { signal: AbortSignal.timeout(30_000), redirect: "error" });
+  } catch (error) {
+    console.error("Generated video download failed:", error.name === "AbortError" ? "timeout" : error.cause?.code || error.message);
+    fail(error.name === "AbortError" ? 504 : 502, "Could not save the generated video to history. Please try generating it again.");
+  }
+  if (!response.ok) fail(502, "The generated video is no longer available from the provider. Please generate it again.");
+  const contentType = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+  if (!["video/mp4", "video/webm"].includes(contentType)) {
+    fail(502, "The generated video provider returned an unsupported file type.");
+  }
+  const contentLength = Number(response.headers.get("content-length"));
+  const maximumBytes = 8 * 1024 * 1024;
+  if (Number.isFinite(contentLength) && contentLength > maximumBytes) {
+    fail(413, "This generated video is too large to keep in conversation history (maximum 8 MB).");
+  }
+  const chunks = [];
+  let totalBytes = 0;
+  try {
+    for await (const chunk of response.body) {
+      totalBytes += chunk.length;
+      if (totalBytes > maximumBytes) fail(413, "This generated video is too large to keep in conversation history (maximum 8 MB).");
+      chunks.push(chunk);
+    }
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    console.error("Generated video download failed:", error.name === "AbortError" ? "timeout" : error.cause?.code || error.message);
+    fail(502, "Could not finish saving the generated video to history. Please try again.");
+  }
+  if (!totalBytes) fail(502, "The generated video provider returned an empty file.");
+  return `data:${contentType};base64,${Buffer.concat(chunks).toString("base64")}`;
+}
+
 async function serializePost(db, post, viewerId) {
   const owner = await db.prepare("SELECT * FROM users WHERE id = ?").get(post.user_id);
   return {
@@ -316,7 +362,11 @@ export function createApp({ databasePath, mediaStorage: configuredMediaStorage }
   if (process.env.NODE_ENV === "production") {
     if (!databaseUrl) throw new Error("DATABASE_URL must be configured for production; local SQLite is not supported for public production.");
     if (!upstashUrl) throw new Error("Configure Upstash Redis credentials for shared production rate limiting.");
-    if (!configuredMediaStorage && !process.env.SUPABASE_URL?.trim() && !process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() && !process.env.SUPABASE_STORAGE_BUCKET?.trim()) {
+    if (!configuredMediaStorage && (
+      !process.env.SUPABASE_URL?.trim() ||
+      !process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
+      !process.env.SUPABASE_STORAGE_BUCKET?.trim()
+    )) {
       throw new Error("Configure Supabase Storage for production uploads.");
     }
     const publicOrigin = process.env.PUBLIC_ORIGIN?.trim();
@@ -804,58 +854,126 @@ export function createApp({ databasePath, mediaStorage: configuredMediaStorage }
   });
 
   app.post("/api/chat", aiLimiter, async (req, res) => {
-    const apiKey = process.env.GROQ_API_KEY?.trim();
-    if (!apiKey) fail(503, "AI chat is not configured. Set GROQ_API_KEY on the server.");
-    const model = process.env.GROQ_MODEL?.trim() || "openai/gpt-oss-120b";
+    const groqApiKey = process.env.GROQ_API_KEY?.trim();
+    const cloudflareAccountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
+    const cloudflareApiToken = process.env.CLOUDFLARE_API_TOKEN?.trim();
+    const textModel = process.env.GROQ_MODEL?.trim() || "openai/gpt-oss-120b";
+    const visionModel = process.env.CLOUDFLARE_VISION_MODEL?.trim() || "@cf/llava-hf/llava-1.5-7b-hf";
     const { system, messages, max_tokens: maxTokens } = req.body || {};
     if (!Array.isArray(messages) || messages.length < 1 || messages.length > 40) fail(400, "Messages must contain between 1 and 40 items.");
     if (system !== undefined && (typeof system !== "string" || system.length > 16000)) fail(400, "System prompt is invalid.");
-    const chatMessages = [
-      ...(system ? [{ role: "system", content: system }] : []),
-      ...messages.map((message) => {
-        if (!message || !["user", "assistant"].includes(message.role) ||
-          typeof message.content !== "string" || message.content.length > 12000) {
-          fail(400, "Each message must have a supported role and valid text content.");
-        }
-        return { role: message.role, content: message.content };
-      }),
-    ];
+    let hasImage = false;
+    const chatMessages = [];
+    if (system) chatMessages.push({ role: "system", content: system });
+    for (const message of messages) {
+      if (!message || !["user", "assistant"].includes(message.role) ||
+        typeof message.content !== "string" || message.content.length > 12000) {
+        fail(400, "Each message must have a supported role and valid text content.");
+      }
+      if (message.image === undefined) {
+        chatMessages.push({ role: message.role, content: message.content });
+        continue;
+      }
+      if (message.role !== "user" || typeof message.image !== "string") {
+        fail(400, "An image may only be attached to a user message.");
+      }
+      const imageMatch = /^data:image\/(?:jpeg|png|webp);base64,([a-z0-9+/]+=*)$/i.exec(message.image);
+      if (!imageMatch || message.image.length > 5 * 1024 * 1024) {
+        fail(400, "The image must be a supported JPEG, PNG, or WebP file up to 3.5 MB.");
+      }
+      hasImage = true;
+      chatMessages.push({
+        role: message.role,
+        content: message.content,
+        image: [...Buffer.from(imageMatch[1], "base64")],
+      });
+    }
+    if (hasImage && (!cloudflareAccountId || !cloudflareApiToken)) {
+      fail(503, "Photo understanding is not configured. Set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN on the server.");
+    }
+    if (!hasImage && !groqApiKey) {
+      fail(503, "AI chat is not configured. Set GROQ_API_KEY on the server.");
+    }
     const requestedTokens = Number(maxTokens);
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 30_000);
+    const timeout = setTimeout(() => controller.abort(), hasImage ? 60_000 : 30_000);
     let upstream;
     try {
-      upstream = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: "Bearer " + apiKey },
-        body: JSON.stringify({
-          model,
-          messages: chatMessages,
-          max_tokens: Number.isFinite(requestedTokens) ? Math.min(Math.max(requestedTokens, 1), 2000) : 1000,
-        }),
-        signal: controller.signal,
-      });
+      if (hasImage) {
+        const latestImage = [...chatMessages].reverse().find((message) => message.image);
+        const modelPath = visionModel.split("/").map((segment, index) =>
+          index === 0 && segment.startsWith("@") ? segment : encodeURIComponent(segment)).join("/");
+        const conversationContext = chatMessages
+          .filter((message) => !message.image)
+          .slice(-6)
+          .map((message) => `${message.role}: ${message.content.slice(-600)}`);
+        upstream = await fetch(`https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cloudflareAccountId)}/ai/run/${modelPath}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${cloudflareApiToken}` },
+          body: JSON.stringify({
+            image: latestImage.image,
+            prompt: [
+              system?.slice(0, 4000),
+              ...conversationContext,
+              `user: ${latestImage.content.slice(0, 4000)}`,
+            ].filter(Boolean).join("\n\n"),
+            max_tokens: Number.isFinite(requestedTokens) ? Math.min(Math.max(requestedTokens, 1), 1024) : 512,
+          }),
+          signal: controller.signal,
+        });
+      } else {
+        upstream = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer " + groqApiKey },
+          body: JSON.stringify({
+            model: textModel,
+            messages: chatMessages,
+            max_tokens: Number.isFinite(requestedTokens) ? Math.min(Math.max(requestedTokens, 1), 2000) : 1000,
+          }),
+          signal: controller.signal,
+        });
+      }
       if (!upstream.ok) {
         const status = upstream.status;
         let message = "The AI provider could not complete the request.";
-        if (status === 401 || status === 403) {
+        const providerError = hasImage ? await upstream.json().catch(() => null) : null;
+        const providerMessage = Array.isArray(providerError?.errors)
+          ? providerError.errors.map((item) => item.message).filter((item) => typeof item === "string").join(" ").slice(0, 300)
+          : "";
+        if (hasImage && status === 400) {
+          message = providerMessage
+            ? `Cloudflare could not analyze this photo: ${providerMessage}`
+            : "Cloudflare could not analyze this photo. Check its image format and size, then try again.";
+        } else if (hasImage && status === 413) {
+          message = "This photo is too large for Cloudflare to analyze. Try a smaller photo or crop it and upload again.";
+        } else if (hasImage && (status === 401 || status === 403)) {
+          message = "Cloudflare rejected the photo-understanding request. Check the Workers AI token permissions and account access.";
+        } else if (hasImage && status === 404) {
+          message = `Cloudflare does not recognize vision model "${visionModel}". Set CLOUDFLARE_VISION_MODEL to an available image model and restart the API.`;
+        } else if (hasImage && status === 429) {
+          message = "Cloudflare Workers AI reached a rate or daily usage limit. Check Workers AI usage and try again after the daily reset.";
+        } else if (!hasImage && (status === 401 || status === 403)) {
           message = "Groq rejected the API key. Check GROQ_API_KEY in .env and restart the API.";
-        } else if (status === 404) {
-          message = `Groq does not recognize model "${model}". Set GROQ_MODEL to an available model and restart the API.`;
-        } else if (status === 429) {
+        } else if (!hasImage && status === 404) {
+          message = `Groq does not recognize model "${textModel}". Set GROQ_MODEL to an available model and restart the API.`;
+        } else if (!hasImage && status === 429) {
           message = "Groq rate limit or usage quota reached. Try again later or check your Groq account.";
         }
-        console.error("AI provider returned HTTP", status);
+        console.error(hasImage ? "Cloudflare vision provider returned HTTP" : "Groq AI provider returned HTTP", status);
         fail(status === 429 ? 503 : 502, message);
       }
       const data = await upstream.json();
-      const text = data.choices?.[0]?.message?.content;
+      const text = hasImage
+        ? data.result?.description
+        : data.choices?.[0]?.message?.content;
       if (typeof text !== "string" || !text.trim()) fail(502, "The AI provider returned no reply. Try again or check the configured model.");
-      res.json({ content: [{ type: "text", text }] });
+      res.json({ content: [{ type: "text", text: hasImage ? `[[MOOD:happy]] ${text}` : text }] });
     } catch (error) {
       if (error instanceof HttpError) throw error;
-      console.error("AI provider request failed:", error.name === "AbortError" ? "timeout" : error.message);
-      fail(error.name === "AbortError" ? 504 : 502, "The AI provider is temporarily unavailable.");
+      console.error(hasImage ? "Cloudflare vision request failed:" : "AI provider request failed:", error.name === "AbortError" ? "timeout" : error.message);
+      fail(error.name === "AbortError" ? 504 : 502, hasImage
+        ? "Cloudflare Workers AI could not analyze the photo. Try again shortly."
+        : "The AI provider is temporarily unavailable.");
     } finally {
       clearTimeout(timeout);
     }
@@ -864,7 +982,12 @@ export function createApp({ databasePath, mediaStorage: configuredMediaStorage }
   app.get("/api/ai/conversations", async (req, res) => {
     const conversations = await db.prepare(`
       SELECT c.id, c.title, c.created_at, c.updated_at,
-        (SELECT content FROM ai_messages WHERE conversation_id = c.id ORDER BY created_at DESC, id DESC LIMIT 1) AS last_message
+        (SELECT content FROM ai_messages m WHERE m.conversation_id = c.id
+          AND NOT EXISTS (
+            SELECT 1 FROM non_direct_message_hidden h
+            WHERE h.message_type = 'ai' AND h.message_id = m.id AND h.user_id = c.user_id
+          )
+          ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS last_message
       FROM ai_conversations c
       WHERE c.user_id = ?
       ORDER BY c.updated_at DESC, c.id DESC
@@ -896,9 +1019,13 @@ export function createApp({ databasePath, mediaStorage: configuredMediaStorage }
     const messages = await db.prepare(`
       SELECT id, role, content, attachments_json, created_at FROM ai_messages
       WHERE conversation_id = ?
+        AND NOT EXISTS (
+          SELECT 1 FROM non_direct_message_hidden h
+          WHERE h.message_type = 'ai' AND h.message_id = ai_messages.id AND h.user_id = ?
+        )
       ORDER BY created_at, id
       LIMIT 500
-    `).all(conversation.id);
+    `).all(conversation.id, req.user.id);
     res.json({ messages: await Promise.all(messages.map(async (message) => ({
       id: message.id,
       role: message.role,
@@ -908,6 +1035,87 @@ export function createApp({ databasePath, mediaStorage: configuredMediaStorage }
     }))) });
   });
 
+  app.delete("/api/ai/conversations/:conversationId/messages", async (req, res) => {
+   const conversation = await db.prepare("SELECT id FROM ai_conversations WHERE id = ? AND user_id = ?")
+     .get(req.params.conversationId, req.user.id);
+   if (!conversation) fail(404, "Conversation not found.");
+   await db.prepare(`
+     INSERT OR IGNORE INTO non_direct_message_hidden (message_type, message_id, user_id)
+     SELECT 'ai', id, ? FROM ai_messages WHERE conversation_id = ?
+   `).run(req.user.id, conversation.id);
+   res.status(204).end();
+  });
+
+  app.delete("/api/ai/conversations/:conversationId/messages/:messageId", async (req, res) => {
+   const conversation = await db.prepare("SELECT id FROM ai_conversations WHERE id = ? AND user_id = ?")
+     .get(req.params.conversationId, req.user.id);
+   if (!conversation) fail(404, "Conversation not found.");
+   const message = await db.prepare("SELECT id FROM ai_messages WHERE id = ? AND conversation_id = ?")
+     .get(req.params.messageId, conversation.id);
+   if (!message) fail(404, "Message not found.");
+   if (req.query.scope === "me") {
+     await db.prepare("INSERT OR IGNORE INTO non_direct_message_hidden (message_type, message_id, user_id) VALUES ('ai', ?, ?)")
+       .run(message.id, req.user.id);
+   } else {
+     await db.prepare("DELETE FROM ai_messages WHERE id = ?").run(message.id);
+   }
+   res.status(204).end();
+  });
+
+  app.get("/api/saved-media", async (req, res) => {
+   const items = await db.prepare("SELECT id, kind, label, media_json, created_at FROM saved_media WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 300")
+     .all(req.user.id);
+   res.json({ items: await Promise.all(items.map(async (item) => ({
+     id: item.id,
+     kind: item.kind,
+     label: item.label,
+     media: await resolveMedia(db, parseJson(item.media_json, {})),
+     createdAt: item.created_at,
+   }))) });
+  });
+
+  app.post("/api/saved-media", async (req, res) => {
+   const kind = req.body?.kind;
+   const dataUrl = req.body?.dataUrl;
+   const label = typeof req.body?.label === "string" ? req.body.label.trim().slice(0, 200) : "";
+   const validImage = typeof dataUrl === "string" &&
+     /^data:image\/(?:jpeg|png|webp|gif);base64,[a-z0-9+/]+=*$/i.test(dataUrl) &&
+     dataUrl.length <= 11 * 1024 * 1024;
+   const validVideo = typeof dataUrl === "string" &&
+     /^data:video\/(?:mp4|webm);base64,[a-z0-9+/]+=*$/i.test(dataUrl) &&
+     dataUrl.length <= 11 * 1024 * 1024;
+   if (!((kind === "image" && validImage) || (kind === "video" && validVideo))) {
+     fail(400, "Only valid images and videos up to 8 MB can be saved.");
+   }
+   const storedMedia = await persistMedia(db, { dataUrl }, req.user.id);
+   const item = {
+     id: randomUUID(),
+     userId: req.user.id,
+     kind,
+     label: label || (kind === "image" ? "Saved photo" : "Saved video"),
+     mediaJson: JSON.stringify(storedMedia),
+     createdAt: Date.now(),
+   };
+   await db.prepare("INSERT INTO saved_media (id, user_id, kind, label, media_json, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+     .run(item.id, item.userId, item.kind, item.label, item.mediaJson, item.createdAt);
+   res.status(201).json({
+     item: {
+       id: item.id,
+       kind: item.kind,
+       label: item.label,
+       media: await resolveMedia(db, storedMedia),
+       createdAt: item.createdAt,
+     },
+   });
+  });
+
+  app.delete("/api/saved-media/:mediaId", async (req, res) => {
+   const result = await db.prepare("DELETE FROM saved_media WHERE id = ? AND user_id = ?")
+     .run(req.params.mediaId, req.user.id);
+   if (!result.changes) fail(404, "Saved media not found.");
+   res.status(204).end();
+  });
+
   app.post("/api/ai/conversations/:conversationId/messages", async (req, res) => {
     const conversation = await db.prepare("SELECT id, title FROM ai_conversations WHERE id = ? AND user_id = ?")
       .get(req.params.conversationId, req.user.id);
@@ -915,12 +1123,23 @@ export function createApp({ databasePath, mediaStorage: configuredMediaStorage }
     const role = req.body?.role;
     const content = typeof req.body?.content === "string" ? req.body.content.trim() : "";
     const attachments = req.body?.attachments === undefined ? [] : req.body.attachments;
+    const userAttachmentsValid = role === "user" && Array.isArray(attachments) && attachments.every((attachment) =>
+      attachment && typeof attachment === "object" &&
+      /^data:image\/(?:jpeg|png|webp|gif);base64,[a-z0-9+/]+=*$/i.test(attachment.dataUrl || "") &&
+      attachment.dataUrl.length <= 5 * 1024 * 1024);
+    const generatedAttachment = Array.isArray(attachments) && attachments.length === 1 ? attachments[0] : null;
+    const generatedAttachmentValid = role === "assistant" && generatedAttachment?.generated === true &&
+      ["image", "video"].includes(generatedAttachment.kind) &&
+      typeof generatedAttachment.prompt === "string" && generatedAttachment.prompt.trim().length > 0 &&
+      generatedAttachment.prompt.length <= 12_000 &&
+      typeof generatedAttachment.mediaUrl === "string" &&
+      (generatedAttachment.kind === "image"
+        ? /^data:image\/(?:jpeg|png|webp);base64,[a-z0-9+/]+=*$/i.test(generatedAttachment.mediaUrl) &&
+          generatedAttachment.mediaUrl.length <= 11 * 1024 * 1024
+        : /^https:\/\/\S+$/i.test(generatedAttachment.mediaUrl));
     if (!["user", "assistant"].includes(role) || !content || content.length > 12_000 ||
       !Array.isArray(attachments) || attachments.length > 1 ||
-      (attachments.length > 0 && role !== "user") ||
-      attachments.some((attachment) => !attachment || typeof attachment !== "object" ||
-        !/^data:image\/(?:jpeg|png|webp|gif);base64,[a-z0-9+/]+=*$/i.test(attachment.dataUrl || "") ||
-        attachment.dataUrl.length > 5 * 1024 * 1024)) {
+      (attachments.length > 0 && !(userAttachmentsValid || generatedAttachmentValid))) {
       fail(400, "Message role or content is invalid.");
     }
     const count = (await db.prepare("SELECT COUNT(*) AS count FROM ai_messages WHERE conversation_id = ?")
@@ -928,11 +1147,21 @@ export function createApp({ databasePath, mediaStorage: configuredMediaStorage }
     if (count >= 500) fail(409, "This conversation has reached its message limit. Start a new conversation.");
     const id = randomUUID();
     const createdAt = Date.now();
-    const storedAttachments = await persistMedia(db, attachments.map((attachment) => ({
-      kind: "image",
-      dataUrl: attachment.dataUrl,
-      fileName: typeof attachment.fileName === "string" ? attachment.fileName.slice(0, 160) : "photo",
-    })), req.user.id);
+    const attachmentData = role === "assistant" && generatedAttachment
+      ? [{
+        generated: true,
+        kind: generatedAttachment.kind,
+        prompt: generatedAttachment.prompt.trim(),
+        mediaUrl: generatedAttachment.kind === "video"
+          ? await downloadGeneratedVideo(generatedAttachment.mediaUrl)
+          : generatedAttachment.mediaUrl,
+      }]
+      : attachments.map((attachment) => ({
+        kind: "image",
+        dataUrl: attachment.dataUrl,
+        fileName: typeof attachment.fileName === "string" ? attachment.fileName.slice(0, 160) : "photo",
+      }));
+    const storedAttachments = await persistMedia(db, attachmentData, req.user.id);
     const attachmentsJson = JSON.stringify(storedAttachments);
     const save = db.transaction(async () => {
       await db.prepare("INSERT INTO ai_messages (id, conversation_id, role, content, attachments_json, created_at) VALUES (?, ?, ?, ?, ?, ?)")
@@ -1003,6 +1232,7 @@ export function createApp({ databasePath, mediaStorage: configuredMediaStorage }
 
   app.post("/api/media/generate", mediaLimiter, async (req, res) => {
     const { kind, prompt: rawPrompt } = req.body || {};
+    const dataSaver = req.body?.dataSaver === true;
     if (!["image", "video"].includes(kind)) fail(400, "Choose image or video generation.");
     if (typeof rawPrompt !== "string" || !rawPrompt.trim() || rawPrompt.trim().length > 2000) {
       fail(400, "Describe what you want to generate in 1–2,000 characters.");
@@ -1020,7 +1250,7 @@ export function createApp({ databasePath, mediaStorage: configuredMediaStorage }
             {
               method: "POST",
               headers: { "Content-Type": "application/json", Authorization: "Bearer " + cloudflareApiToken },
-              body: JSON.stringify({ prompt, steps: 4 }),
+              body: JSON.stringify({ prompt, steps: 4, ...(dataSaver ? { width: 768, height: 768 } : {}) }),
               signal: controller.signal,
             },
           );
@@ -1067,7 +1297,7 @@ export function createApp({ databasePath, mediaStorage: configuredMediaStorage }
         const upstream = await fetch("https://api.openai.com/v1/images/generations", {
           method: "POST",
           headers: { "Content-Type": "application/json", Authorization: "Bearer " + apiKey },
-          body: JSON.stringify({ model: "gpt-image-1", prompt, size: "1024x1024", quality: "medium", n: 1 }),
+          body: JSON.stringify({ model: "gpt-image-1", prompt, size: "1024x1024", quality: dataSaver ? "low" : "medium", n: 1 }),
           signal: controller.signal,
         });
         if (!upstream.ok) {
@@ -1076,9 +1306,11 @@ export function createApp({ databasePath, mediaStorage: configuredMediaStorage }
           const message = upstream.status === 401 || upstream.status === 403
             ? "OpenAI rejected the image API key. Check OPENAI_API_KEY."
             : upstream.status === 429
-              ? providerCode === "insufficient_quota"
-                ? "OpenAI image generation has no available API quota. Check billing, usage limits, and payment method for the API account."
-                : "OpenAI rate limit or image quota reached. Check API billing and usage limits, then try again later."
+              ? ["insufficient_quota", "billing_hard_limit_reached"].includes(providerCode)
+                ? `OpenAI image generation has no available API quota. Check billing, usage limits, and payment method for the API account.${!process.env.CLOUDFLARE_ACCOUNT_ID?.trim() || !process.env.CLOUDFLARE_API_TOKEN?.trim() ? " To use Cloudflare Workers AI instead, configure CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN on the server." : ""}`
+                : providerCode === "rate_limit_exceeded"
+                  ? "OpenAI image generation is being rate limited. Wait a few minutes and try again, or check the API account's rate limits."
+                  : "OpenAI image generation hit a rate or quota limit. Check API billing and usage limits, then try again later."
               : "OpenAI could not generate the image. Check the model and account configuration.";
           console.error("Image provider returned HTTP", upstream.status, providerCode || "no provider error code");
           fail(upstream.status === 429 ? 503 : 502, message);
@@ -1555,6 +1787,25 @@ export function createApp({ databasePath, mediaStorage: configuredMediaStorage }
     const user = await db.prepare("SELECT * FROM users WHERE username = ? COLLATE NOCASE AND password_hash NOT LIKE 'deleted:%'").get(req.params.username);
     if (!user) fail(404, "User not found.");
     if (await isBlockedUser(db, user.id, req.user.id)) fail(404, "User not found.");
+    if (user.id !== req.user.id) {
+      const preferencesRow = await db.prepare("SELECT preferences_json FROM user_preferences WHERE user_id = ?").get(user.id);
+      let profileViewNotifications = false;
+      try {
+        profileViewNotifications = JSON.parse(preferencesRow?.preferences_json || "{}").profile_view_notifications === true;
+      } catch (error) {
+        console.error("Could not read profile-view preferences:", error.message);
+        fail(500, "Profile notification preferences could not be read.");
+      }
+      if (profileViewNotifications) {
+        await db.prepare(`
+          INSERT INTO profile_views (profile_user_id, viewer_user_id, viewed_at, read_at)
+          VALUES (?, ?, ?, NULL)
+          ON CONFLICT(profile_user_id, viewer_user_id)
+          DO UPDATE SET viewed_at = excluded.viewed_at, read_at = NULL
+          WHERE profile_views.viewed_at < excluded.viewed_at - 86400000
+        `).run(user.id, req.user.id, Date.now());
+      }
+    }
     const canViewProfile = await canViewUser(db, user.id, req.user.id);
     const follower = Boolean(await db.prepare("SELECT 1 FROM follows WHERE follower_id = ? AND followed_id = ?")
       .get(req.user.id, user.id));
@@ -1575,6 +1826,34 @@ export function createApp({ databasePath, mediaStorage: configuredMediaStorage }
       )
         : [],
     });
+  });
+
+  app.get("/api/users/me/profile-views", async (req, res) => {
+    const views = await db.prepare(`
+      SELECT profile_views.viewer_user_id AS id, users.username, users.display_name AS name,
+        users.avatar_url AS avatarUrl, users.avatar_gradient_json AS avatarGradient,
+        profile_views.viewed_at AS viewedAt, profile_views.read_at AS readAt
+      FROM profile_views
+      JOIN users ON users.id = profile_views.viewer_user_id
+      WHERE profile_views.profile_user_id = ?
+        AND users.password_hash NOT LIKE 'deleted:%'
+      ORDER BY profile_views.viewed_at DESC
+      LIMIT 50
+    `).all(req.user.id);
+    res.json({
+      views: views.map((view) => ({
+        ...view,
+        avatarGradient: JSON.parse(view.avatarGradient || '["#FF6A3D","#FF3D6A"]'),
+      })),
+    });
+  });
+
+  app.post("/api/users/me/profile-views/read", async (req, res) => {
+    const result = await db.prepare(`
+      UPDATE profile_views SET read_at = ?
+      WHERE profile_user_id = ? AND read_at IS NULL
+    `).run(Date.now(), req.user.id);
+    res.json({ updated: result.changes });
   });
 
   app.post("/api/users/:userId/follow", socialActionLimiter, async (req, res) => {
@@ -1910,8 +2189,12 @@ export function createApp({ databasePath, mediaStorage: configuredMediaStorage }
   app.get("/api/conversations", async (req, res) => {
     const conversations = await db.prepare(`
       SELECT conversations.*,
-        (SELECT text FROM messages WHERE conversation_id = conversations.id ORDER BY created_at DESC LIMIT 1) AS last_message,
-        (SELECT created_at FROM messages WHERE conversation_id = conversations.id ORDER BY created_at DESC LIMIT 1) AS last_message_at
+        (SELECT text FROM messages m WHERE m.conversation_id = conversations.id
+          AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id = m.id AND h.user_id = ?)
+          ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS last_message,
+        (SELECT created_at FROM messages m WHERE m.conversation_id = conversations.id
+          AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id = m.id AND h.user_id = ?)
+          ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS last_message_at
       FROM conversations
       WHERE (member_low = ? OR member_high = ?)
         AND NOT EXISTS (
@@ -1920,7 +2203,7 @@ export function createApp({ databasePath, mediaStorage: configuredMediaStorage }
             AND b.blocked_id = ?
         )
       ORDER BY COALESCE(last_message_at, conversations.created_at) DESC
-    `).all(req.user.id, req.user.id, req.user.id, req.user.id);
+    `).all(req.user.id, req.user.id, req.user.id, req.user.id, req.user.id, req.user.id);
     res.json({ conversations: await Promise.all(conversations.map(async conversation => {
       const otherId = conversation.member_low === req.user.id ? conversation.member_high : conversation.member_low;
       const other = await db.prepare("SELECT id, username, display_name, avatar_url FROM users WHERE id = ?").get(otherId);
@@ -1961,8 +2244,18 @@ export function createApp({ databasePath, mediaStorage: configuredMediaStorage }
   app.get("/api/groups", async (req, res) => {
     const groups = await db.prepare(`
       SELECT g.*, m.role,
-        (SELECT text FROM chat_group_messages WHERE group_id = g.id ORDER BY created_at DESC, id DESC LIMIT 1) AS last_message,
-        (SELECT created_at FROM chat_group_messages WHERE group_id = g.id ORDER BY created_at DESC, id DESC LIMIT 1) AS last_message_at,
+        (SELECT text FROM chat_group_messages gm WHERE gm.group_id = g.id
+          AND NOT EXISTS (
+            SELECT 1 FROM non_direct_message_hidden h
+            WHERE h.message_type = 'group' AND h.message_id = gm.id AND h.user_id = m.user_id
+          )
+          ORDER BY gm.created_at DESC, gm.id DESC LIMIT 1) AS last_message,
+        (SELECT created_at FROM chat_group_messages gm WHERE gm.group_id = g.id
+          AND NOT EXISTS (
+            SELECT 1 FROM non_direct_message_hidden h
+            WHERE h.message_type = 'group' AND h.message_id = gm.id AND h.user_id = m.user_id
+          )
+          ORDER BY gm.created_at DESC, gm.id DESC LIMIT 1) AS last_message_at,
         (SELECT COUNT(*) FROM chat_group_members WHERE group_id = g.id) AS member_count
       FROM chat_groups g JOIN chat_group_members m ON m.group_id = g.id
       WHERE m.user_id = ?
@@ -2074,8 +2367,12 @@ export function createApp({ databasePath, mediaStorage: configuredMediaStorage }
       SELECT m.*, u.username, u.display_name, u.avatar_url
       FROM chat_group_messages m JOIN users u ON u.id = m.sender_id
       WHERE m.group_id = ?
+        AND NOT EXISTS (
+          SELECT 1 FROM non_direct_message_hidden h
+          WHERE h.message_type = 'group' AND h.message_id = m.id AND h.user_id = ?
+        )
       ORDER BY m.created_at DESC, m.id DESC LIMIT ?
-    `).all(group.id, limit)).reverse();
+    `).all(group.id, req.user.id, limit)).reverse();
     res.json({ messages: await Promise.all(messages.map(async (message) => ({
       id: message.id,
       senderId: message.sender_id,
@@ -2113,6 +2410,32 @@ export function createApp({ databasePath, mediaStorage: configuredMediaStorage }
       payload: await resolveMedia(db, storedPayload),
       createdAt,
     } });
+  });
+
+  app.delete("/api/groups/:groupId/messages", async (req, res) => {
+    const group = await groupForMember(req.params.groupId, req.user.id);
+    if (!group) fail(404, "Group not found.");
+    await db.prepare(`
+      INSERT OR IGNORE INTO non_direct_message_hidden (message_type, message_id, user_id)
+      SELECT 'group', id, ? FROM chat_group_messages WHERE group_id = ?
+    `).run(req.user.id, group.id);
+    res.status(204).end();
+  });
+
+  app.delete("/api/groups/:groupId/messages/:messageId", async (req, res) => {
+    const group = await groupForMember(req.params.groupId, req.user.id);
+    if (!group) fail(404, "Group not found.");
+    const message = await db.prepare("SELECT id, sender_id FROM chat_group_messages WHERE id = ? AND group_id = ?")
+      .get(req.params.messageId, group.id);
+    if (!message) fail(404, "Message not found.");
+    if (req.query.scope === "me") {
+      await db.prepare("INSERT OR IGNORE INTO non_direct_message_hidden (message_type, message_id, user_id) VALUES ('group', ?, ?)")
+        .run(message.id, req.user.id);
+    } else {
+      if (message.sender_id !== req.user.id) fail(403, "You can only unsend your own messages.");
+      await db.prepare("DELETE FROM chat_group_messages WHERE id = ?").run(message.id);
+    }
+    res.status(204).end();
   });
 
   app.get("/api/conversations/:conversationId/messages", async (req, res) => {
@@ -2233,6 +2556,16 @@ export function createApp({ databasePath, mediaStorage: configuredMediaStorage }
       if (message.sender_id !== req.user.id) fail(403, "You can only delete your own messages.");
       await db.prepare("DELETE FROM messages WHERE id = ?").run(req.params.messageId);
     }
+    res.status(204).end();
+  });
+
+  app.delete("/api/conversations/:conversationId/messages", async (req, res) => {
+    const conversation = await conversationForUser(req.params.conversationId, req.user.id);
+    if (!conversation) fail(404, "Conversation not found.");
+    await db.prepare(`
+      INSERT OR IGNORE INTO message_hidden (message_id, user_id)
+      SELECT id, ? FROM messages WHERE conversation_id = ?
+    `).run(req.user.id, conversation.id);
     res.status(204).end();
   });
 

@@ -3,6 +3,8 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 const migrationUrl = new URL("../supabase/migrations/202610180001_initial_schema.sql", import.meta.url);
+const chatMediaMigrationUrl = new URL("../supabase/migrations/202610210001_chat_media_actions.sql", import.meta.url);
+const profileViewsMigrationUrl = new URL("../supabase/migrations/202610210002_profile_view_notifications.sql", import.meta.url);
 
 test("Supabase schema migration creates all tables before their foreign-key dependents", async () => {
   const sql = await readFile(migrationUrl, "utf8");
@@ -12,7 +14,7 @@ test("Supabase schema migration creates all tables before their foreign-key depe
     tables.set(match[1].toLowerCase(), { position: match.index, body: match[2] });
   }
 
-  assert.equal(tables.size, 54);
+  assert.equal(tables.size, 57);
   assert.ok(tables.has("users"));
   assert.ok(tables.has("posts"));
   assert.ok(tables.has("verification_subscriptions"));
@@ -29,7 +31,7 @@ test("Supabase schema migration creates all tables before their foreign-key depe
 test("Supabase schema migration is PostgreSQL SQL and contains no account data", async () => {
   const sql = await readFile(migrationUrl, "utf8");
 
-  assert.equal((sql.match(/CREATE (?:UNIQUE )?INDEX\b/gi) || []).length, 28);
+  assert.equal((sql.match(/CREATE (?:UNIQUE )?INDEX\b/gi) || []).length, 30);
   assert.match(sql, /CREATE EXTENSION IF NOT EXISTS citext/);
   assert.match(sql, /username CITEXT NOT NULL UNIQUE/);
   assert.doesNotMatch(sql, /\b(?:AUTOINCREMENT|PRAGMA|sqlite_master|INSERT OR IGNORE)\b/i);
@@ -50,4 +52,22 @@ test("Supabase schema migration enables row-level security on every app table", 
 
   assert.equal(securedTables.size, tables.length);
   for (const table of tables) assert.ok(securedTables.has(table), `${table} must have RLS enabled`);
+});
+
+test("chat media actions migration adds private tables to an initialized Supabase project", async () => {
+  const sql = await readFile(chatMediaMigrationUrl, "utf8");
+
+  assert.match(sql, /CREATE TABLE IF NOT EXISTS public\.non_direct_message_hidden/i);
+  assert.match(sql, /CREATE TABLE IF NOT EXISTS public\.saved_media/i);
+  assert.match(sql, /CREATE INDEX IF NOT EXISTS saved_media_user_created/i);
+  assert.match(sql, /ALTER TABLE public\.non_direct_message_hidden ENABLE ROW LEVEL SECURITY/i);
+  assert.match(sql, /ALTER TABLE public\.saved_media ENABLE ROW LEVEL SECURITY/i);
+});
+
+test("profile-view notifications migration adds a private table to an initialized Supabase project", async () => {
+  const sql = await readFile(profileViewsMigrationUrl, "utf8");
+
+  assert.match(sql, /CREATE TABLE IF NOT EXISTS public\.profile_views/i);
+  assert.match(sql, /PRIMARY KEY \(profile_user_id, viewer_user_id\)/i);
+  assert.match(sql, /ALTER TABLE public\.profile_views ENABLE ROW LEVEL SECURITY/i);
 });

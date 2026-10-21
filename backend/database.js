@@ -33,6 +33,15 @@ export function openDatabase(databasePath = process.env.DATABASE_PATH || "backen
       preferences_json TEXT NOT NULL DEFAULT '{}',
       updated_at INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS profile_views (
+      profile_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      viewer_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      viewed_at INTEGER NOT NULL,
+      read_at INTEGER,
+      PRIMARY KEY (profile_user_id, viewer_user_id),
+      CHECK (profile_user_id != viewer_user_id)
+    );
+    CREATE INDEX IF NOT EXISTS profile_views_owner_time ON profile_views(profile_user_id, viewed_at DESC);
     CREATE TABLE IF NOT EXISTS ai_conversations (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -208,6 +217,21 @@ export function openDatabase(databasePath = process.env.DATABASE_PATH || "backen
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       PRIMARY KEY (message_id, user_id)
     );
+    CREATE TABLE IF NOT EXISTS non_direct_message_hidden (
+      message_type TEXT NOT NULL CHECK (message_type IN ('group', 'ai')),
+      message_id TEXT NOT NULL,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      PRIMARY KEY (message_type, message_id, user_id)
+    );
+    CREATE TABLE IF NOT EXISTS saved_media (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK (kind IN ('image', 'video', 'file', 'link')),
+      label TEXT NOT NULL DEFAULT '',
+      media_json TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS saved_media_user_created ON saved_media(user_id, created_at DESC);
     CREATE TABLE IF NOT EXISTS message_poll_votes (
       message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
