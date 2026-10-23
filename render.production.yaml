@@ -1,0 +1,52 @@
+services:
+  - type: web
+    name: converse-production
+    runtime: node
+    plan: 2c-4g
+    region: oregon
+    numInstances: 1
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_ENV
+        value: production
+      - key: PUBLIC_ORIGIN
+        fromService:
+          name: converse-production
+          type: web
+          envVarKey: RENDER_EXTERNAL_URL
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_PROJECT_REF
+        sync: false
+      - key: DATABASE_SSL
+        value: verify-full
+      - key: DATABASE_POOL_SIZE
+        value: "5"
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: SUPABASE_STORAGE_BUCKET
+        value: converse-media
+      - key: UPSTASH_REDIS_REST_URL
+        sync: false
+      - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: CLOUDFLARE_ACCOUNT_ID
+        sync: false
+      - key: CLOUDFLARE_API_TOKEN
+        sync: false
+      - key: CLOUDFLARE_VISION_MODEL
+        value: "@cf/llava-hf/llava-1.5-7b-hf"
+      - key: REPLICATE_API_TOKEN
+        sync: false
+      - key: REPLICATE_VIDEO_MODEL
+        sync: false
